@@ -167,6 +167,50 @@ let browser;
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} has horizontal overflow`);
     await page.screenshot({ path: path.join(qaDir, `写作小书房-${name}.png`), fullPage: true });
   }
+  // 问字里整个词一起问：每个字一个田字格，下面直接接这个词的近义词，不用选字、不用换页。
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.locator("[data-view='characters']").first().click();
+  await query("强大");
+  assert.equal(await page.locator("#result .char-cell").count(), 2);
+  assert.equal(await page.locator("#result .pick").count(), 0);
+  await page.locator("#result .char-cell .grid-box svg").nth(1).waitFor();
+  assert.deepEqual(await page.locator("#result .char-cell .py").allTextContents(), ["qiáng", "dà"]);
+  assert.match(await textOf("#result .word-syn"), /强烈/);
+  assert.equal(await page.locator("#openWordDesk").count(), 0);
+  await page.locator("#result .word-syn .word-heading h2 button").click();
+  assert.deepEqual(await page.evaluate(() => window.__spoken.slice(-1)), ["强大"]);
+  await page.locator("#result .word-syn [data-save='强烈']").first().click();
+  assert.match(await page.evaluate(() => localStorage.getItem("ruogu-wenzi-wordbag-v1")), /强烈/);
+  await page.locator("#result .word-syn [data-save='强烈']").first().click();
+  assert.doesNotMatch(await page.evaluate(() => localStorage.getItem("ruogu-wenzi-wordbag-v1")), /强烈/);
+  await query("音乐");
+  await page.locator("#result .char-cell .grid-box svg").nth(1).waitFor();
+  assert.deepEqual(await page.locator("#result .char-cell .py").allTextContents(), ["yīn", "yuè"]);
+  await query("兴高采烈");
+  await page.locator("#result .char-cell .grid-box svg").nth(3).waitFor();
+  assert.equal(await page.locator("#result .char-cell").count(), 4);
+  for (const [width, height, name] of [[1024, 768, "iPad横屏"], [768, 1024, "iPad竖屏"], [390, 844, "手机窄屏"]]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `整词问字 ${name} has horizontal overflow`);
+    await page.screenshot({ path: path.join(qaDir, `问字整词-${name}.png`), fullPage: true });
+  }
+  // 老用法不变：说「强大的强」还是单个字；说到一半的「强大的」还是让他选字。
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await query("强大的强");
+  assert.equal(await page.locator("#result .char-cell").count(), 0);
+  assert.equal(await page.locator("#result .hero .grid-box").count(), 1);
+  assert.equal(await page.locator("#openWordDesk").count(), 1);
+  await query("强大的");
+  assert.ok(await page.locator("#result .pick").count() > 1);
+  // 整词查过之后，小书房页面上还留着的旧结果不在当前词条列表里，也照样能收藏。
+  await page.locator("[data-view='synonyms']").first().click();
+  const oldWord = await page.locator("#writingResult [data-save]").first().getAttribute("data-save");
+  const bagWords = () => page.evaluate(() => JSON.parse(localStorage.getItem("ruogu-wenzi-wordbag-v1") || "[]").map(item => item.word));
+  await page.locator("#writingResult [data-save]").first().click();
+  assert.ok((await bagWords()).includes(oldWord), `${oldWord} should be saved from the earlier result`);
+  await page.locator("#writingResult [data-save]").first().click();
+  assert.equal((await bagWords()).includes(oldWord), false);
   assert.equal(await page.evaluate(() => localStorage.getItem("ruogu-literacy-profiles-v1")), oldProfile);
   // 语音不支持 / 存储拒绝时，查词仍可使用。
   await page.addInitScript(() => { window.SpeechRecognition = undefined; window.webkitSpeechRecognition = undefined; });
@@ -230,6 +274,11 @@ let browser;
   const offlinePage = await offlineContext.newPage();
   await offlinePage.goto(url);
   await offlinePage.evaluate(async () => { await navigator.serviceWorker.ready; if (!navigator.serviceWorker.controller) await new Promise(resolve => navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true })); });
+  // 整词问字离线也能用：在线时先把「强大」两个字的笔顺缓存下来。
+  await offlinePage.evaluate(() => { WENZI_WRITING.setView("characters"); WENZI_DEBUG.ask("强大"); });
+  await offlinePage.locator("#result .char-cell .grid-box svg").nth(1).waitFor();
+  await offlinePage.waitForTimeout(500);
+  await offlinePage.evaluate(() => WENZI_WRITING.setView("synonyms"));
   await offlineContext.setOffline(true);
   await offlinePage.reload();
   await offlinePage.locator(".word-slip").first().waitFor();
@@ -240,6 +289,10 @@ let browser;
   assert.match(await offlinePage.locator(".usage-focus").innerText(), /辨一辨/);
   await offlinePage.evaluate(() => document.fonts.ready);
   assert.equal(await offlinePage.evaluate(() => document.fonts.check('28px "Ruogu Kai Web"', "丰富清晰")), true);
+  await offlinePage.evaluate(() => { WENZI_WRITING.setView("characters"); WENZI_DEBUG.ask("强大"); });
+  await offlinePage.locator("#result .char-cell .grid-box svg").nth(1).waitFor();
+  assert.equal(await offlinePage.locator("#result .char-cell").count(), 2);
+  assert.match(await offlinePage.locator("#result .word-syn").evaluate(node => { const copy = node.cloneNode(true); copy.querySelectorAll("rt,rp").forEach(el => el.remove()); return copy.textContent; }), /强烈/);
   await offlineContext.close();
-  console.log(JSON.stringify({ ok: true, tested: "词典查询与浏览、楷体实际加载、语音路由、朗读、拼音、词袋重载、查字笔顺、旧记录保留、存储异常、离线、三种屏幕", qaDir }));
+  console.log(JSON.stringify({ ok: true, tested: "词典查询与浏览、楷体实际加载、语音路由、朗读、拼音、词袋重载、查字笔顺、整词问字（田字格＋近义词，含离线）、旧记录保留、存储异常、离线、三种屏幕", qaDir }));
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => { if (browser) await browser.close(); server.close(); });

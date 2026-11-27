@@ -94,7 +94,10 @@
       const choices = DATA.homophones[key] || DATA.homophones[key.replace(/v/g, "u")] || [];
       return { mode: "choose", choices: choices.slice(0, 24), ctx: "", heading: `读 ${key} 的字` };
     }
-    text = text.replace(/^(我要找|我想找|找一下|找|查一下|查)/, "").replace(/字$/, "");
+    const writing = window.WENZI_WRITING;
+    text = text.replace(/^(我要找|我想找|找一下|找|查一下|查)/, "");
+    // 「强大的字」「艳字」去掉末尾的「字」；「名字」「数字」本身是以「字」结尾的词，要留着
+    if (/字$/.test(text) && !(writing && writing.hasWord(text))) text = text.replace(/字$/, "");
     const match = text.match(/^(.+?)(?:里面|里|中)?的(?:那个)?(.)$/);
     if (match) {
       const ctx = match[1];
@@ -108,6 +111,9 @@
       return { mode: "char", ch: target, ctx, heard };
     }
     if (text.length === 1) return { mode: "char", ch: text, ctx: "" };
+    // 整个词一起问（「强大」「兴高采烈」）：不用再选哪个字，每个字一个田字格，下面接这个词的近义词。
+    // 「强大的」这种说到一半的还算不上词，照旧让他选字；「目的」这类本身就以「的」结尾的词除外。
+    if (text.length <= 4 && !/[^\p{Script=Han}]/u.test(text) && ((writing && writing.hasWord(text)) || !/的$/.test(text))) return { mode: "word", word: text };
     const choices = [...new Set([...text])].filter((c) => /\p{Script=Han}/u.test(c));
     if (choices.length === 1) return { mode: "char", ch: choices[0], ctx: text };
     return { mode: "choose", choices, ctx: text, heading: `你要找「${text}」里的哪个字？` };
@@ -118,6 +124,7 @@
     const query = parseQuery(raw);
     if (!query) return;
     if (query.mode === "choose") return renderChoose(query);
+    if (query.mode === "word") return showWord(query.word);
     showChar(query.ch, query.ctx, query.heard);
   }
 
@@ -215,8 +222,58 @@
     });
 
     renderSynonyms(activeWord);
-    drawChar(ch);
+    writer = drawChar(ch, null, () => { writer = null; });
     remember(ch, contextWord);
+    els.result.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  // ---------- 整个词一起问：每个字一个田字格，下面接这个词的近义词 ----------
+  function showWord(word) {
+    const writing = window.WENZI_WRITING;
+    if (writing) writing.setView("characters");
+    els.welcome.hidden = true;
+    const chars = [...word];
+    // 多音字按这个词里的读法注音（「音乐」的乐读 yuè），词库里没有这个词再用单字的主读音
+    const syllables = (writing && writing.syllables(word)) || [];
+    const store = loadStore();
+    els.result.innerHTML = `
+      <section class="card word-hero">
+        <div class="char-cells">${chars.map((ch, i) => {
+          const info = DATA.chars[ch];
+          const reading = syllables[i] || (info ? info.py[0] : "");
+          return `<div class="char-cell">
+            <div class="py">${reading ? `<span>${escapeHtml(reading)}</span>` : ""}</div>
+            <div class="grid-box"></div>
+            <div class="hero-actions">
+              <button class="btn solid" type="button" data-act="animate">▶ 看怎么写</button>
+              <button class="btn" type="button" data-act="quiz">✍️ 跟着描</button>
+              ${CARDS[ch]
+                ? `<button class="btn stamp" type="button" data-act="card">字源</button>`
+                : `<button class="btn quiet" type="button" data-act="wish">${store.wish[ch] ? "已记下，等妈妈做字源卡" : `想听「${escapeHtml(ch)}」的故事`}</button>`}
+            </div>
+          </div>`;
+        }).join("")}</div>
+      </section>
+      ${writing ? `<div class="word-syn">${writing.wordBody(word)}</div>` : ""}`;
+
+    const writers = [];
+    const finished = new Set();
+    els.result.querySelectorAll(".char-cell").forEach((cell, i) => {
+      const ch = chars[i];
+      writers[i] = drawChar(ch, cell.querySelector(".grid-box"), () => { writers[i] = null; });
+      cell.querySelectorAll("[data-act]").forEach((button) => button.addEventListener("click", () => heroAction(button.dataset.act, button, {
+        ch, ctx: word, target: writers[i],
+        // 整个词都描对了，就把这个词连起来读给他听
+        done: () => {
+          finished.add(i);
+          const all = finished.size === chars.length;
+          speak(all ? `${word}，写对啦` : "写对啦");
+          if (all) finished.clear();
+        }
+      })));
+    });
+    els.result.querySelectorAll(".word-syn [data-say]").forEach((button) => button.addEventListener("click", () => speak(button.dataset.say)));
+    chars.forEach((ch) => remember(ch, word));
     els.result.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
@@ -267,16 +324,17 @@
     box.querySelectorAll("[data-say]").forEach((button) => button.addEventListener("click", () => speak(button.dataset.say)));
   }
 
-  function drawChar(ch) {
-    const box = document.getElementById("gridBox");
-    if (!box) return;
-    writer = null;
+  // 单字查询用页面上的 gridBox；整词查询每个字各传一个格子进来
+  function drawChar(ch, box, onLoadError) {
+    box = box || document.getElementById("gridBox");
+    if (!box) return null;
+    let me = null;
     if (!window.HanziWriter) {
       box.innerHTML = `<div class="fallback-char">${escapeHtml(ch)}</div>`;
-      return;
+      return null;
     }
     const size = box.clientWidth;
-    writer = window.HanziWriter.create(box, ch, {
+    me = window.HanziWriter.create(box, ch, {
       width: size,
       height: size,
       padding: 14,
@@ -294,21 +352,27 @@
           .catch(onError);
       },
       onLoadCharDataError: () => {
-        writer = null;
+        me = null;
         box.innerHTML = `<div class="fallback-char">${escapeHtml(ch)}</div>`;
+        if (onLoadError) onLoadError();
       }
     });
-    writer.animateCharacter();
+    me.animateCharacter();
+    return me;
   }
 
-  function heroAction(act, button) {
-    const { ch, ctx } = current;
-    if (act === "animate" && writer) { writer.cancelQuiz(); writer.showCharacter(); writer.animateCharacter(); }
-    if (act === "quiz" && writer) {
-      writer.showOutline();
-      writer.hideCharacter();
-      writer.quiz({
-        onComplete: () => { speak("写对啦"); window.setTimeout(() => writer && writer.animateCharacter(), 600); }
+  // 单字查询用 current / writer；整词查询把那一格的字、所在词和笔顺实例放进 cell 传进来
+  function heroAction(act, button, cell) {
+    const { ch, ctx, target, done } = cell || { ch: current.ch, ctx: current.ctx, target: writer };
+    if (act === "animate" && target) { target.cancelQuiz(); target.showCharacter(); target.animateCharacter(); }
+    if (act === "quiz" && target) {
+      target.showOutline();
+      target.hideCharacter();
+      target.quiz({
+        onComplete: () => {
+          if (done) done(); else speak("写对啦");
+          window.setTimeout(() => target && target.animateCharacter(), 600);
+        }
       });
     }
     if (act === "speak") speak(ctx ? `${ctx}的${ch}` : ch);

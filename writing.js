@@ -178,13 +178,10 @@
   function header(word, note, label) {
     return `<header class="word-heading"><div><p class="eyebrow">${label || "换个词，说得更贴切"}</p><h2><button type="button" data-say="${escape(word)}" aria-label="听读音：${escape(word)}">${ruby(word)}</button><span>还可以怎么说？</span></h2></div><p class="choice-note">${escape(note)}</p></header>`;
   }
-  function renderWord(word, remember = true) {
-    if (!word) { $("askTip").textContent = "先说一个词，比如「可爱」。"; return; }
-    activeWord = word;
-    setView("synonyms");
+  // 一个词的近义词内容。小书房自己用，问字里整个词一起问时也接在田字格下面（app.js 的 showWord）。
+  function wordBody(word) {
     const entry = findEntry(word);
     visibleItems = new Map();
-    const box = $("writingResult");
     if (entry) {
       // 从相关词查入时，展示它自己的用法，不把原组的其他词误称为它的近义词。
       const direct = entry.word === word || aliases[word] === entry.word;
@@ -192,22 +189,27 @@
       const near = direct ? items.filter(item => !item.related) : [];
       const related = direct ? items.filter(item => item.related) : items;
       if (!direct && entry.word !== word) related.unshift({ word: entry.word, when: `「${entry.word}」这一组里的相关表达，意思不完全相同。` });
-      box.innerHTML = header(word, direct ? entry.note : `你找到了「${entry.word}」这一组。下面是相关表达，选词时要看看各自的意思。`)
+      return header(word, direct ? entry.note : `你找到了「${entry.word}」这一组。下面是相关表达，选词时要看看各自的意思。`)
         + usageFocus(word)
         + (near.length ? `<div class="result-section-head"><h3>意思相近，可以比较着用</h3><span>点词语听读音</span></div><div class="word-slips">${cards(near, word)}</div>` : "")
         + (related.length ? `<div class="result-section-head related-head"><h3>换个角度描写</h3><span>意思有区别，看看再选</span></div><div class="word-slips related-slips">${cards(related, word)}</div>` : "")
-        + (entry.tip ? `<aside class="writing-seed"><span class="seed-mark" aria-hidden="true">✳</span><div><h3>再多写一点点</h3><p>${escape(entry.tip)}</p></div><button type="button" data-say="${escape(entry.tip)}" aria-label="听写作小提示">听一听 ↗</button></aside>` : "");
-      box.insertAdjacentHTML("beforeend", dictionarySection(word, true));
-    } else if (usage.has(word)) {
-      box.innerHTML = header(word, "先看搭配和例句，再看看这个词与相关表达的区别。", "常用写作词，放进自己的句子") + usageFocus(word) + dictionarySection(word) + familySection(word);
-    } else {
-      const found = dictionarySection(word);
-      if (found) {
-        box.innerHTML = header(word, "同一个词可能有几种意思。先看意思，再选适合原句的词。", "在词典里找到这些") + found;
-      } else {
-        box.innerHTML = `<section class="no-word"><p class="eyebrow">词语还在慢慢收集</p><h2>「<span class="lookup-word">${escape(word)}</span>」暂时没有收录</h2><p>可以换一个常用词，或点「翻词典」找找相近的表达。</p><div class="suggested-words">${["可爱", "高兴", "漂亮", "安静", "认真"].map(w => `<button type="button" data-query="${w}">${ruby(w)} →</button>`).join("")}</div></section>`;
-      }
+        + (entry.tip ? `<aside class="writing-seed"><span class="seed-mark" aria-hidden="true">✳</span><div><h3>再多写一点点</h3><p>${escape(entry.tip)}</p></div><button type="button" data-say="${escape(entry.tip)}" aria-label="听写作小提示">听一听 ↗</button></aside>` : "")
+        + dictionarySection(word, true);
     }
+    if (usage.has(word)) {
+      return header(word, "先看搭配和例句，再看看这个词与相关表达的区别。", "常用写作词，放进自己的句子") + usageFocus(word) + dictionarySection(word) + familySection(word);
+    }
+    const found = dictionarySection(word);
+    if (found) {
+      return header(word, "同一个词可能有几种意思。先看意思，再选适合原句的词。", "在词典里找到这些") + found;
+    }
+    return `<section class="no-word"><p class="eyebrow">词语还在慢慢收集</p><h2>「<span class="lookup-word">${escape(word)}</span>」暂时没有收录</h2><p>可以换一个常用词，或点「翻词典」找找相近的表达。</p><div class="suggested-words">${["可爱", "高兴", "漂亮", "安静", "认真"].map(w => `<button type="button" data-query="${w}">${ruby(w)} →</button>`).join("")}</div></section>`;
+  }
+  function renderWord(word, remember = true) {
+    if (!word) { $("askTip").textContent = "先说一个词，比如「可爱」。"; return; }
+    activeWord = word;
+    setView("synonyms");
+    $("writingResult").innerHTML = wordBody(word);
     if (remember) {
       const recent = load(HISTORY_KEY, []).filter(w => typeof w === "string" && w !== word);
       save(HISTORY_KEY, [word, ...recent].slice(0, 12));
@@ -240,7 +242,11 @@
   }
   function toggleSave(word, button) {
     const found = bag.some(item => item.word === word);
-    const item = visibleItems.get(word);
+    // 问字里整词查过近义词后，小书房页面上还留着的旧结果已不在当前列表里；这时按词库数据补一份，照样能收藏。
+    const group = dictionary.get(word);
+    const item = visibleItems.get(word) || (usage.has(word) || dictionary.has(word)
+      ? { ...withUsage({ word, when: usage.has(word) || !group ? "" : group[0].definition }), source: word }
+      : undefined);
     const next = found ? bag.filter(item => item.word !== word) : item ? [...bag, item] : bag;
     if (!save(BAG_KEY, next)) {
       const status = view === "wordbag" ? $("bagStatus") : $("askTip");
@@ -285,7 +291,7 @@
     else if (button.dataset.say && (button.closest("#writingWorkspace") || button.closest("#wordbagWorkspace"))) speak(button.dataset.say);
   });
   window.addEventListener("hashchange", () => setView(location.hash.slice(1), false));
-  window.WENZI_WRITING = { route, setView, getView: () => view, ruby, speak, normalize, resolveWord };
+  window.WENZI_WRITING = { route, setView, getView: () => view, ruby, speak, normalize, resolveWord, wordBody, syllables: word => pinyin[word] || null, hasWord: word => usage.has(word) || dictionary.has(word) || headwords.has(word) };
   const initialView = location.hash.slice(1) || "synonyms";
   renderWord(activeWord, false);
   setView(initialView);

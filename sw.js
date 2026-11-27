@@ -1,12 +1,12 @@
 const cachePrefix = "ruogu-wenzi-";
-const cacheName = `${cachePrefix}v4`;
+const cacheName = `${cachePrefix}v5`;
 const strokeCache = `${cachePrefix}strokes`;
 const assets = [
   "./",
   "./index.html",
-  "./wenzi.css?v=4",
-  "./app.js?v=3",
-  "./writing.js?v=4",
+  "./wenzi.css?v=5",
+  "./app.js?v=4",
+  "./writing.js?v=5",
   "./data/writing.js?v=3",
   "./data/writing-usage.js?v=4",
   "./data/word-pinyin.js?v=4",

@@ -453,3 +453,11 @@ ruby { ruby-align: center; }
   .usage-meaning { font-size: 14px; }
   .usage-example { font-size: 19px; }
 }
+
+/* 问字里整个词一起问：每个字一个田字格，下面接这个词的近义词（app.js 的 showWord） */
+.word-hero .char-cells { display: flex; flex-wrap: wrap; justify-content: center; gap: 22px 28px; }
+.char-cell { display: flex; flex-direction: column; align-items: center; width: 300px; max-width: 100%; }
+.char-cell .py { min-height: 46px; font-size: 34px; letter-spacing: .06em; }
+.char-cell .hero-actions { justify-content: center; margin-top: 14px; }
+.word-syn { animation: rise .3s ease both; }
+@media (max-width: 720px) { .char-cell { width: 270px; } }
