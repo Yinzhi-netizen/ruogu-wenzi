@@ -84,7 +84,7 @@
   }
   function updateCount() { $("bagCount").textContent = bag.length; }
   function setView(next, updateHash = true) {
-    if (!["synonyms", "characters", "wordbag"].includes(next)) next = "synonyms";
+    if (!["synonyms", "characters", "wordbag"].includes(next)) next = "characters";
     view = next;
     document.body.dataset.view = view;
     $("writingWorkspace").hidden = view !== "synonyms";
@@ -292,7 +292,8 @@
   });
   window.addEventListener("hashchange", () => setView(location.hash.slice(1), false));
   window.WENZI_WRITING = { route, setView, getView: () => view, ruby, speak, normalize, resolveWord, wordBody, syllables: word => pinyin[word] || null, hasWord: word => usage.has(word) || dictionary.has(word) || headwords.has(word) };
-  const initialView = location.hash.slice(1) || "synonyms";
+  // 问字排在第一个，也是打开后默认落在的页签
+  const initialView = location.hash.slice(1) || "characters";
   renderWord(activeWord, false);
   setView(initialView);
   updateCount();

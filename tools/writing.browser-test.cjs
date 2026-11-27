@@ -46,6 +46,19 @@ let browser;
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   await page.goto(url);
+  // 打开就是「问字 · 笔顺」（排在第一个的页签），「近义词」在它后面。
+  assert.equal(await page.locator("#charWorkspace").isVisible(), true);
+  assert.equal(await page.locator("#writingWorkspace").isHidden(), true);
+  assert.equal(await page.locator("#askHeading").innerText(), "哪个字还不太会写？");
+  assert.deepEqual(await page.locator(".desk-nav [data-view]").evaluateAll(buttons => buttons.map(b => [b.dataset.view, b.textContent.replace(/\s+/g, "").slice(0, 2)])), [["characters", "01"], ["synonyms", "02"], ["wordbag", "03"]]);
+  assert.equal(await page.locator(".desk-nav [aria-current='page']").getAttribute("data-view"), "characters");
+  // 页签上面的印章是首页，点它回到问字；带 #synonyms 打开则直接落在近义词。
+  await page.locator("[data-view='synonyms']").first().click();
+  assert.equal(await page.evaluate(() => WENZI_WRITING.getView()), "synonyms");
+  await page.locator(".brand").click();
+  await page.waitForFunction(() => WENZI_WRITING.getView() === "characters");
+  await page.goto(url + "#synonyms");
+  await page.waitForFunction(() => WENZI_WRITING.getView() === "synonyms");
   await page.locator(".word-slip").first().waitFor();
   await page.evaluate(() => document.fonts.ready);
   assert.equal(await page.evaluate(() => document.fonts.check('28px "Ruogu Kai Web"', "可爱明白清晰")), true);
@@ -294,5 +307,5 @@ let browser;
   assert.equal(await offlinePage.locator("#result .char-cell").count(), 2);
   assert.match(await offlinePage.locator("#result .word-syn").evaluate(node => { const copy = node.cloneNode(true); copy.querySelectorAll("rt,rp").forEach(el => el.remove()); return copy.textContent; }), /强烈/);
   await offlineContext.close();
-  console.log(JSON.stringify({ ok: true, tested: "词典查询与浏览、楷体实际加载、语音路由、朗读、拼音、词袋重载、查字笔顺、整词问字（田字格＋近义词，含离线）、旧记录保留、存储异常、离线、三种屏幕", qaDir }));
+  console.log(JSON.stringify({ ok: true, tested: "默认页签为问字、词典查询与浏览、楷体实际加载、语音路由、朗读、拼音、词袋重载、查字笔顺、整词问字（田字格＋近义词，含离线）、旧记录保留、存储异常、离线、三种屏幕", qaDir }));
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => { if (browser) await browser.close(); server.close(); });

@@ -18,7 +18,7 @@
 <body>
   <div class="page">
     <header class="topbar">
-      <a class="brand" href="#synonyms" aria-label="若谷问字首页">
+      <a class="brand" href="#characters" aria-label="若谷问字首页">
         <span class="seal" aria-hidden="true">问字</span>
         <div><small>忘言居 · 写作小书房</small><strong>若谷问字</strong></div>
       </a>
@@ -35,8 +35,8 @@
       <span class="cover-number" aria-hidden="true">若谷的文字工坊 / 01</span>
     </section>
     <nav class="desk-nav" aria-label="书房功能">
-      <button type="button" data-view="synonyms" aria-current="page"><span>01</span> 近义词</button>
-      <button type="button" data-view="characters"><span>02</span> 问字 · 笔顺</button>
+      <button type="button" data-view="characters" aria-current="page"><span>01</span> 问字 · 笔顺</button>
+      <button type="button" data-view="synonyms"><span>02</span> 近义词</button>
       <button type="button" data-view="wordbag"><span>03</span> 我的词袋 <small id="bagCount">0</small></button>
     </nav>
     <section class="ask" id="askDesk" aria-label="说话或打字查词">
@@ -45,22 +45,22 @@
         <span class="mic-label" id="micLabel">按一下，说话</span>
       </button>
       <div class="ask-copy">
-      <label class="ask-heading" id="askHeading" for="askInput">想找哪个词的近义词？</label>
+      <label class="ask-heading" id="askHeading" for="askInput">哪个字还不太会写？</label>
       <form class="ask-form" id="askForm">
         <input id="askInput" type="text" autocomplete="off" enterkeyhint="search"
-               maxlength="80" placeholder="比如：可爱的近义词有哪些" aria-describedby="askTip" />
+               maxlength="80" placeholder="比如：鲜艳的艳" aria-describedby="askTip" />
         <button class="ask-button" type="submit">找一找 <span aria-hidden="true">→</span></button>
       </form>
-      <p class="ask-tip" id="askTip" role="status">可以直接说「可爱的近义词有哪些」，也可以打字。</p>
+      <p class="ask-tip" id="askTip" role="status">像这样说：「鲜艳的艳」「蓝天的蓝」。也可以直接打一个词。</p>
       </div>
     </section>
 
     <main>
-      <section id="writingWorkspace" aria-label="近义词与用法">
+      <section id="writingWorkspace" aria-label="近义词与用法" hidden>
         <div class="topic-bar" id="topicBar" aria-label="按主题找词"></div>
         <div id="writingResult" aria-live="polite"></div>
       </section>
-      <section id="charWorkspace" aria-label="查字与笔顺" hidden>
+      <section id="charWorkspace" aria-label="查字与笔顺">
     <div id="result" aria-live="polite"></div>
     <section class="welcome" id="welcome">
       <p class="welcome-title">最近问过</p>
@@ -87,7 +87,7 @@
   <script src="./data/writing.js?v=3"></script>
   <script src="./data/writing-usage.js?v=4"></script>
   <script src="./data/word-pinyin.js?v=4"></script>
-  <script src="./writing.js?v=5"></script>
+  <script src="./writing.js?v=6"></script>
   <script src="./app.js?v=4"></script>
   <script>
     if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("./sw.js").catch(() => {});
