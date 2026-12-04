@@ -86,6 +86,10 @@
   }
 
   // ---------- 解析一句话 ----------
+  // 孩子常把问题说成一句话：「冒着缕缕轻烟的冒怎么写」「冒字怎么写呀」。
+  // 先把问句尾巴（怎么写、怎么读、笔顺…）去掉，再去句子里找那个字。
+  const ASK_TAIL = /(?:(?:这|那)(?:个)?)?字?(?:的)?(?:到底)?(?:要)?(?:怎么写呀|怎么写啊|怎么写呢|怎么写|怎样写|如何写|怎么读呀|怎么读啊|怎么读|怎样读|怎么念|念什么|读什么|笔顺怎么写|笔顺是什么|笔顺|不会写|写错了)$/u;
+
   function parseQuery(raw) {
     let text = String(raw || "").replace(/[\s，。！？、,.!?“”"'「」《》：:；;]/g, "");
     if (!text) return null;
@@ -96,8 +100,14 @@
     }
     const writing = window.WENZI_WRITING;
     text = text.replace(/^(我要找|我想找|找一下|找|查一下|查)/, "");
+    const withoutAsk = text.replace(ASK_TAIL, "");
+    if (withoutAsk !== text) {
+      // 只说了「怎么写」，没说要问哪个字
+      if (!withoutAsk) return null;
+      text = withoutAsk;
+    }
     // 「强大的字」「艳字」去掉末尾的「字」；「名字」「数字」本身是以「字」结尾的词，要留着
-    if (/字$/.test(text) && !(writing && writing.hasWord(text))) text = text.replace(/字$/, "");
+    if (text.length > 1 && /字$/.test(text) && !(writing && writing.hasWord(text))) text = text.replace(/字$/, "");
     const match = text.match(/^(.+?)(?:里面|里|中)?的(?:那个)?(.)$/);
     if (match) {
       const ctx = match[1];
@@ -122,7 +132,7 @@
   function ask(raw) {
     if (window.WENZI_WRITING && window.WENZI_WRITING.route(raw)) return;
     const query = parseQuery(raw);
-    if (!query) return;
+    if (!query) { setTip("说一个字或词试试，比如「鲜艳的艳」，「怎么写」前面要带上那个字。", true); return; }
     if (query.mode === "choose") return renderChoose(query);
     if (query.mode === "word") return showWord(query.word);
     showChar(query.ch, query.ctx, query.heard);
@@ -498,49 +508,117 @@
     els.tip.classList.toggle("is-hot", Boolean(hot));
   }
 
+  // iPad 上的识别结果不一定是能展开的列表，逐条取更稳。
+  function heardFrom(event) {
+    const results = event && event.results;
+    if (!results || !results.length) return "";
+    let text = "";
+    for (let i = 0; i < results.length; i += 1) {
+      const result = results[i];
+      const alternative = result && (result[0] || (result.item && result.item(0)));
+      if (alternative && alternative.transcript) text += alternative.transcript;
+    }
+    return text;
+  }
+
+  function lastIsFinal(event) {
+    const results = event && event.results;
+    if (!results || !results.length) return false;
+    const last = results[results.length - 1] || (results.item && results.item(results.length - 1));
+    return Boolean(last && last.isFinal);
+  }
+
+  function resetMic() {
+    recognizer = null;
+    listening = false;
+    els.mic.classList.remove("is-listening");
+    els.mic.setAttribute("aria-pressed", "false");
+    els.micLabel.textContent = "按一下，说话";
+  }
+
   function startListening() {
     if (!Recognition) {
       els.input.focus();
-      setTip("这里不能直接听。请点键盘上的 🎤 说话，说完点「查」。", true);
+      setTip("这里不能直接听。请点键盘上的 🎤 说话，说完点「找一找」。", true);
       return;
     }
-    if (recognizer) { recognizer.stop(); return; }
-    window.speechSynthesis && window.speechSynthesis.cancel();
-    recognizer = new Recognition();
-    recognizer.lang = "zh-CN";
-    recognizer.interimResults = true;
-    recognizer.continuous = false;
-    recognizer.onstart = () => {
+    // 还在听：再按一下是「说完了」。已经停了却没收到结束事件：重新开始，别让麦克风卡住。
+    if (recognizer) {
+      if (listening) { try { recognizer.stop(); } catch (_) {} return; }
+      try { recognizer.abort(); } catch (_) {}
+      resetMic();
+    }
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+
+    const rec = new Recognition();
+    recognizer = rec;
+    rec.lang = "zh-CN";
+    rec.interimResults = true;
+    rec.continuous = false;
+    if ("maxAlternatives" in rec) rec.maxAlternatives = 1;
+
+    let heard = "";
+    let answered = false;
+    let speechError = false;
+    let closed = false;
+    let timeout = 0;
+    let watchdog = 0;
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      window.clearTimeout(timeout);
+      window.clearTimeout(watchdog);
+      if (recognizer === rec) resetMic();
+    };
+    const answer = () => {
+      if (answered || speechError || !heard) return;
+      answered = true;
+      ask(heard);
+    };
+
+    // 说话最多听 15 秒；浏览器万一不给 onend，18 秒时兜底收回状态，下一次按麦克风照样能用。
+    timeout = window.setTimeout(() => { try { rec.stop(); } catch (_) {} }, 15000);
+    watchdog = window.setTimeout(() => { const pending = heard; try { rec.abort(); } catch (_) {} close(); if (!answered && pending) { answered = true; ask(pending); } }, 18000);
+
+    rec.onstart = () => {
+      if (recognizer !== rec) return;
       listening = true;
       els.mic.classList.add("is-listening");
       els.mic.setAttribute("aria-pressed", "true");
       els.micLabel.textContent = "我在听…";
-      setTip(window.WENZI_WRITING.getView() === "characters" ? "说吧，比如「鲜艳的艳」。" : "说吧，比如「可爱的近义词有哪些」。", true);
+      const charMode = !window.WENZI_WRITING || window.WENZI_WRITING.getView() === "characters";
+      setTip(charMode ? "说吧，比如「鲜艳的艳」。" : "说吧，比如「可爱的近义词有哪些」。", true);
     };
-    let answered = false;
-    let speechError = false;
-    const timeout = window.setTimeout(() => recognizer && recognizer.stop(), 15000);
-    recognizer.onresult = (event) => {
-      const text = [...event.results].map((r) => r[0].transcript).join("");
+    rec.onresult = (event) => {
+      if (recognizer !== rec) return;
+      const text = heardFrom(event);
+      if (!text) return;
+      heard = text;
       els.input.value = text;
-      if (event.results[event.results.length - 1].isFinal && !answered) { answered = true; ask(text); }
+      if (lastIsFinal(event)) { close(); answer(); }
     };
-    recognizer.onerror = (event) => {
+    rec.onerror = (event) => {
+      if (recognizer !== rec) return;
+      const error = event && event.error;
+      close();
+      if (error === "aborted") return; // 自己停掉的（切到别的窗口、换页签），不算出错
       speechError = true;
-      if (event.error === "not-allowed" || event.error === "service-not-allowed") setTip("需要允许使用麦克风。也可以点键盘上的 🎤 说话。", true);
-      else if (event.error === "no-speech") setTip("没听清，再按一下说一次吧。", true);
+      if (error === "not-allowed" || error === "service-not-allowed") setTip("需要允许使用麦克风才能直接说。也可以点键盘上的 🎤 说话。", true);
+      else if (error === "no-speech") setTip("没听清，再按一下说一次吧。", true);
+      else if (error === "network") setTip("这会儿连不上语音服务。也可以点键盘上的 🎤 说话。", true);
       else setTip("没听清，再试一次，或者点键盘上的 🎤 说话。", true);
     };
-    recognizer.onend = () => {
-      window.clearTimeout(timeout);
-      recognizer = null;
-      listening = false;
-      els.mic.classList.remove("is-listening");
-      els.mic.setAttribute("aria-pressed", "false");
-      els.micLabel.textContent = "按一下，说话";
-      if (!answered && !speechError) setTip("说完后，也可以点「找一找」。", false);
+    rec.onend = () => {
+      if (recognizer !== rec) return;
+      close();
+      // 有的浏览器只给中间结果、不给最终结果：说完了，也照听到的话查一次。
+      if (!answered && !speechError) {
+        if (heard) answer();
+        else setTip("没听清，再按一下说一次吧。", true);
+      }
     };
-    try { recognizer.start(); } catch (_) { window.clearTimeout(timeout); recognizer = null; setTip("没启动成功，再按一下试试。", true); }
+    try { rec.start(); } catch (_) { close(); setTip("没启动成功，再按一下试试。", true); }
   }
 
   // ---------- 事件 ----------

@@ -98,6 +98,54 @@ let browser;
   await page.locator("#micButton").click();
   await page.evaluate(() => { window.__recognizer.onerror({ error: "not-allowed" }); window.__recognizer.onend(); });
   assert.match(await page.locator("#askTip").innerText(), /麦克风/);
+  // 语音：若谷会把问题说成整句话（「冒着缕缕轻烟的冒怎么写」），要直接落到那个字的田字格，不再让他选字。
+  await page.locator("[data-view='characters']").first().click();
+  await page.locator("#micButton").click();
+  await page.evaluate(() => {
+    const result = [{ transcript: "冒着缕缕轻烟的冒怎么写" }]; result.isFinal = true;
+    window.__recognizer.onresult({ results: [result] });
+  });
+  assert.equal(await page.locator("#result .choose-row").count(), 0);
+  await page.locator("#gridBox svg").first().waitFor();
+  assert.match(await textOf("#result .said"), /冒着缕缕轻烟/);
+  assert.match(await page.locator("#result .hero-info .py").innerText(), /mào/);
+  assert.equal(await page.locator("#micButton").getAttribute("aria-pressed"), "false");
+  // 有的浏览器只给中间结果、不给最终结果：说完（onend）也要照听到的话查一次。
+  await page.locator("#micButton").click();
+  await page.evaluate(() => {
+    const result = [{ transcript: "鲜艳的艳" }]; result.isFinal = false;
+    window.__recognizer.onresult({ results: [result] });
+    window.__recognizer.onend();
+  });
+  await page.waitForSelector("#result .said");
+  assert.match(await textOf("#result .said"), /鲜艳/);
+  // 报错后浏览器没给 onend：下一次按麦克风要重新开始，而不是先白按一下。
+  const stale = await page.evaluateHandle(() => window.__recognizer);
+  await page.evaluate(() => window.__recognizer.onerror({ error: "network" }));
+  await page.locator("#micButton").click();
+  assert.equal(await page.evaluate(old => window.__recognizer !== old, stale), true);
+  await page.evaluate(() => {
+    const result = [{ transcript: "蓝天的蓝" }]; result.isFinal = true;
+    window.__recognizer.onresult({ results: [result] });
+  });
+  assert.match(await textOf("#result .said"), /蓝天/);
+  // 在近义词页说整句问字（带问号），也要切回问字，显示那个字的田字格。
+  await page.locator("[data-view='synonyms']").first().click();
+  await page.locator("#micButton").click();
+  await page.evaluate(() => {
+    const result = [{ transcript: "温暖的暖怎么写？" }]; result.isFinal = true;
+    window.__recognizer.onresult({ results: [result] });
+  });
+  assert.equal(await page.evaluate(() => WENZI_WRITING.getView()), "characters");
+  assert.match(await textOf("#result .said"), /温暖/);
+  // 在近义词页说一个词，照旧出近义词。
+  await page.locator("[data-view='synonyms']").first().click();
+  await page.locator("#micButton").click();
+  await page.evaluate(() => {
+    const result = [{ transcript: "高兴" }]; result.isFinal = true;
+    window.__recognizer.onresult({ results: [result] });
+  });
+  assert.match(await textOf("#writingResult"), /开心/);
   await query("火星小泡泡的近义词");
   assert.match(await page.locator("#writingResult").innerText(), /暂时没有收录/);
   await query('<img src=x onerror=alert(1)>的近义词');
@@ -254,6 +302,17 @@ let browser;
   assert.deepEqual(grammar, [["dà", "dì", "。"], ["dì", "miàn", "cā", "de"], ["shuō", "chū", "le"]]);
   const parses = await page.evaluate(() => ["可爱的近义词有哪些？", "帮我查一下高兴的近义词", "漂亮有哪些近义词"].map(WENZI_WRITING.normalize));
   assert.deepEqual(parses, ["可爱", "高兴", "漂亮"]);
+  // 孩子把问题说成整句话：问句尾巴要去掉，落到句子里的那个字。
+  const askParses = await page.evaluate(() => ["冒着缕缕轻烟的冒怎么写", "冒怎么写", "冒字怎么写", "强烈的烈的怎么写", "缕缕轻烟的冒", "蓝天的蓝怎么写？", "怎么写"].map(q => WENZI_DEBUG.parseQuery(q)).map(p => (p ? [p.mode, p.ch || p.word || "", p.ctx || ""] : null)));
+  assert.deepEqual(askParses, [
+    ["char", "冒", "冒着缕缕轻烟"],
+    ["char", "冒", ""],
+    ["char", "冒", ""],
+    ["char", "烈", "强烈"],
+    ["char", "冒", "缕缕轻烟"],
+    ["char", "蓝", "蓝天"],
+    null
+  ]);
   const usageAudit = await page.evaluate(() => {
     const bad = [], queryFailures = [], legacyMissing = [];
     const words = WENZI_USAGE.words, indexed = new Set(words.map(w => w.word));

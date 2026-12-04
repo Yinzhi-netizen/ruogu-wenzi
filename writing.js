@@ -267,10 +267,12 @@
     }
   }
   function route(raw) {
-    if (!hasIntent(raw) && /(?:的(?:那个)?[\p{Script=Han}]|怎么写|笔顺|怎么读)$/u.test(String(raw))) {
+    // 语音识别出来的句子常带句末标点，「怎么写？」也要认出来是问字，不是找近义词。
+    const spoken = String(raw || "").replace(/[\s，。！？、,.!?～~]+$/g, "");
+    if (!hasIntent(spoken) && /(?:的(?:那个)?[\p{Script=Han}]|怎么写|怎样写|怎么读|怎么念|念什么|笔顺)$/u.test(spoken)) {
       setView("characters"); return false;
     }
-    if (view === "characters" && !hasIntent(raw)) return false;
+    if (view === "characters" && !hasIntent(spoken)) return false;
     const word = resolveWord(raw);
     if (!word) { $("askTip").textContent = "先说一个词，比如「可爱」。"; return true; }
     renderWord(word);
