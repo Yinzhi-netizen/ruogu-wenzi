@@ -470,7 +470,12 @@
         <button class="btn" type="button" id="copyHistory">复制给妈妈（问过的字）</button>
         ${wishList.length ? `<button class="btn stamp" type="button" id="copyWish">复制「想听故事」${wishList.length} 个字</button>` : ""}
       </div>
-      <p class="note" id="copyNote"></p>`;
+      <p class="note" id="copyNote"></p>
+      <details class="voice-log" style="margin-top:18px">
+        <summary>语音记录（麦克风不灵时，复制发给忘言）</summary>
+        <pre style="white-space:pre-wrap;word-break:break-all;font-size:12px;line-height:1.5;max-height:40vh;overflow:auto;margin:10px 0">${escapeHtml(readVoiceLog().slice(-60).join("\n") || "还没有记录。")}</pre>
+        <button class="btn" type="button" id="copyVoiceLog">复制语音记录</button>
+      </details>`;
     els.sheetBody.querySelectorAll("[data-ch]").forEach((b) => b.addEventListener("click", () => { closeSheet(); showChar(b.dataset.ch, ""); }));
     const copy = (text) => {
       const note = document.getElementById("copyNote");
@@ -483,6 +488,7 @@
     });
     const wishButton = document.getElementById("copyWish");
     if (wishButton) wishButton.addEventListener("click", () => copy("若谷想听字源故事的字：" + wishList.join("、")));
+    document.getElementById("copyVoiceLog").addEventListener("click", () => copy("问字语音记录：\n" + readVoiceLog().join("\n")));
     openSheet();
   }
 
@@ -500,12 +506,37 @@
 
   // ---------- 语音 ----------
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  let recognizer = null;
-  let listening = false;
+  // iPad / iPhone（iPad 上的 Safari 自称 Macintosh，靠触点数认出来）。
+  // iOS / iPadOS 27 起，网页语音识别有个系统毛病（WebKit bug 321436）：打开后第一次识别正常，之后常常「聋」——
+  // 麦克风亮着却听不进一个字，或者直接回「不允许」；刷新没用，要把应用彻底关掉重开才好一次。
+  // bug 里两位开发者实测有效的绕法（其中一位就是 iPadOS 27.2.1 的主屏网页应用）：
+  //   ① 每次开始听之前先朗读一句短话，读完再 start()；② 一次只听一句（continuous = false）；
+  //   ③ 页面永远不 stop()/abort() 掐断，让每一次自己结束——掐断过一次，之后就一直聋。
+  const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  const CUE = "你说，我在听";
+  const T = { cueGap: 300, cueMax: 4000, settle: 5000, startMax: 15000, silence: 2500, listenMax: 12000, keyboard: 90000, ...(window.WENZI_VOICE_TIMING || {}) };
+  const VOICE_LOG = "ruogu-wenzi-voicelog-v1";
+  let session = null;      // 正在进行的这一次「听」
+  let lastSession = null;  // 最近开过的一次（iPad 上要等它自己结束，再开下一次）
+  let sessionCount = 0;
+  let failures = 0;
+  let misses = 0;          // iPad 上连着几次什么也没听到
+  let keyboardUntil = 0;   // iPad 麦克风不灵时，这段时间里按麦克风改成打开键盘，用 🎤 听写
 
   function setTip(text, hot) {
     els.tip.textContent = text;
     els.tip.classList.toggle("is-hot", Boolean(hot));
+  }
+
+  function readVoiceLog() {
+    try { const log = JSON.parse(localStorage.getItem(VOICE_LOG) || "[]"); return Array.isArray(log) ? log : []; } catch (_) { return []; }
+  }
+
+  // 每一步都记在这台设备上（不上传）。麦克风不灵时，在「我问过的字」里复制出来，就能看到 iPad 到底回了什么。
+  function voiceNote(text) {
+    const log = readVoiceLog();
+    log.push(`${new Date().toTimeString().slice(0, 8)} ${text}`);
+    try { localStorage.setItem(VOICE_LOG, JSON.stringify(log.slice(-150))); } catch (_) {}
   }
 
   // iPad 上的识别结果不一定是能展开的列表，逐条取更稳。
@@ -528,97 +559,215 @@
     return Boolean(last && last.isFinal);
   }
 
-  function resetMic() {
-    recognizer = null;
-    listening = false;
-    els.mic.classList.remove("is-listening");
-    els.mic.setAttribute("aria-pressed", "false");
-    els.micLabel.textContent = "按一下，说话";
+  function micUi(state) {
+    const labels = { idle: "按一下，说话", cue: "准备听…", listening: "我在听…" };
+    els.mic.classList.toggle("is-listening", state === "listening");
+    els.mic.setAttribute("aria-pressed", String(state !== "idle"));
+    els.micLabel.textContent = labels[state] || labels.idle;
+  }
+
+  function later(s, fn, ms) {
+    const id = window.setTimeout(() => { s.timers = s.timers.filter((t) => t !== id); fn(); }, ms);
+    s.timers.push(id);
+    return id;
+  }
+
+  function useKeyboard(text) {
+    els.input.focus();
+    setTip(text, true);
+  }
+
+  function chineseVoice() {
+    try {
+      const voices = window.speechSynthesis.getVoices() || [];
+      return voices.find((v) => /^zh[-_]CN/i.test(v.lang)) || voices.find((v) => /^zh/i.test(v.lang)) || null;
+    } catch (_) { return null; }
   }
 
   function startListening() {
-    if (!Recognition) {
-      els.input.focus();
-      setTip("这里不能直接听。请点键盘上的 🎤 说话，说完点「找一找」。", true);
-      return;
+    if (!Recognition) return useKeyboard("这里不能直接听。请点键盘上的 🎤 说话，说完点「找一找」。");
+    if (session) return tapAgain(session);
+    if (IOS && Date.now() < keyboardUntil) {
+      voiceNote("麦克风不灵，这次改用键盘听写");
+      return useKeyboard(`先用键盘上的 🎤 说话，说完点「找一找」。${failures >= 2 ? "麦克风一直不灵的话，把「问字」从后台划掉再打开。" : ""}`);
     }
-    // 还在听：再按一下是「说完了」。已经停了却没收到结束事件：重新开始，别让麦克风卡住。
-    if (recognizer) {
-      if (listening) { try { recognizer.stop(); } catch (_) {} return; }
-      try { recognizer.abort(); } catch (_) {}
-      resetMic();
+    const s = { id: ++sessionCount, phase: "cue", heard: "", answered: false, ended: false, timers: [], prev: lastSession };
+    session = s;
+    lastSession = s;
+    if (s.id === 1) {
+      const standalone = window.navigator.standalone || (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+      voiceNote(`环境 ${navigator.userAgent}${standalone ? "｜主屏应用" : ""}`);
     }
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    voiceNote(`#${s.id} 按麦克风`);
+    if (IOS) return cue(s, () => afterPrevious(s, () => listen(s)));
+    if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch (_) {} }
+    listen(s);
+  }
 
-    const rec = new Recognition();
-    recognizer = rec;
+  // iPad：开始听之前先读一句短话（绕开系统「第二次就聋」的毛病），读完再开始听。
+  function cue(s, next) {
+    micUi("cue");
+    setTip("听到「你说，我在听」，再开口说。", true);
+    const synth = window.speechSynthesis;
+    let done = false;
+    let guard = 0;
+    const go = (how) => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(guard);
+      voiceNote(`#${s.id} 提示语${how}`);
+      if (session === s) later(s, next, T.cueGap);
+    };
+    if (!synth || typeof window.SpeechSynthesisUtterance !== "function") return go("（这里不能朗读，直接开始）");
+    try { if (synth.speaking || synth.pending) synth.cancel(); } catch (_) {}
+    const utterance = new window.SpeechSynthesisUtterance(CUE);
+    utterance.lang = "zh-CN";
+    utterance.rate = 1;
+    const voice = chineseVoice();
+    if (voice) utterance.voice = voice;
+    utterance.onend = () => go("读完");
+    utterance.onerror = (event) => go(`没读完（${(event && event.error) || "?"}）`);
+    s.cue = utterance; // 留住引用：iOS 上朗读对象被回收，就收不到 onend
+    // 朗读卡住（iPad 上偶尔 onend 永远不来）：清掉朗读队列，照样开始听
+    guard = later(s, () => { try { synth.cancel(); } catch (_) {} go("超时"); }, T.cueMax);
+    try { synth.speak(utterance); } catch (_) { go("没读出来"); }
+  }
+
+  // iPad：上一次还没自己结束就开新的，系统会把它掐断（之后就一直聋）。等它结束，最多等 T.settle。
+  function afterPrevious(s, next) {
+    const prev = s.prev;
+    const since = Date.now();
+    const check = () => {
+      if (session !== s) return;
+      if (!prev || !prev.rec || prev.ended || Date.now() - since >= T.settle) {
+        if (prev && prev.rec && !prev.ended) voiceNote(`#${s.id} 上一次还没结束，不等了`);
+        return next();
+      }
+      later(s, check, 150);
+    };
+    check();
+  }
+
+  function listen(s) {
+    if (session !== s) return;
+    let rec;
+    try { rec = new Recognition(); } catch (error) { return fail(s, `new 出错 ${(error && error.message) || error}`); }
+    s.rec = rec;
+    s.phase = "starting";
     rec.lang = "zh-CN";
-    rec.interimResults = true;
     rec.continuous = false;
+    rec.interimResults = true;
     if ("maxAlternatives" in rec) rec.maxAlternatives = 1;
-
-    let heard = "";
-    let answered = false;
-    let speechError = false;
-    let closed = false;
-    let timeout = 0;
-    let watchdog = 0;
-
-    const close = () => {
-      if (closed) return;
-      closed = true;
-      window.clearTimeout(timeout);
-      window.clearTimeout(watchdog);
-      if (recognizer === rec) resetMic();
-    };
-    const answer = () => {
-      if (answered || speechError || !heard) return;
-      answered = true;
-      ask(heard);
-    };
-
-    // 说话最多听 15 秒；浏览器万一不给 onend，18 秒时兜底收回状态，下一次按麦克风照样能用。
-    timeout = window.setTimeout(() => { try { rec.stop(); } catch (_) {} }, 15000);
-    watchdog = window.setTimeout(() => { const pending = heard; try { rec.abort(); } catch (_) {} close(); if (!answered && pending) { answered = true; ask(pending); } }, 18000);
-
+    const note = (text) => voiceNote(`#${s.id} ${text}`);
     rec.onstart = () => {
-      if (recognizer !== rec) return;
-      listening = true;
-      els.mic.classList.add("is-listening");
-      els.mic.setAttribute("aria-pressed", "true");
-      els.micLabel.textContent = "我在听…";
+      note("开始听");
+      if (session !== s || s.phase !== "starting") return;
+      s.phase = "listening";
+      micUi("listening");
       const charMode = !window.WENZI_WRITING || window.WENZI_WRITING.getView() === "characters";
       setTip(charMode ? "说吧，比如「鲜艳的艳」。" : "说吧，比如「可爱的近义词有哪些」。", true);
+      // 听了一阵：听到了就照听到的查；一个字也没听到，iPad 上多半是「聋」了
+      later(s, () => {
+        if (session !== s) return;
+        if (s.heard) return answer(s, "听够了");
+        if (IOS) return fail(s, "开始听了却一直没听到声音");
+        missed(s);
+      }, T.listenMax);
     };
+    rec.onaudiostart = () => note("麦克风开了");
+    rec.onspeechstart = () => note("听到有人说话");
+    rec.onnomatch = () => note("没认出来");
     rec.onresult = (event) => {
-      if (recognizer !== rec) return;
       const text = heardFrom(event);
-      if (!text) return;
-      heard = text;
+      const final = lastIsFinal(event);
+      note(`${final ? "结果" : "听到"}「${text.slice(0, 24)}」`);
+      if (session !== s || !text) return;
+      s.heard = text;
       els.input.value = text;
-      if (lastIsFinal(event)) { close(); answer(); }
+      if (final) return answer(s, "说完了");
+      // 一直不给最终结果：停顿一会儿，就照听到的查
+      window.clearTimeout(s.silence);
+      s.silence = later(s, () => answer(s, "停顿了"), T.silence);
     };
     rec.onerror = (event) => {
-      if (recognizer !== rec) return;
-      const error = event && event.error;
-      close();
-      if (error === "aborted") return; // 自己停掉的（切到别的窗口、换页签），不算出错
-      speechError = true;
-      if (error === "not-allowed" || error === "service-not-allowed") setTip("需要允许使用麦克风才能直接说。也可以点键盘上的 🎤 说话。", true);
-      else if (error === "no-speech") setTip("没听清，再按一下说一次吧。", true);
-      else if (error === "network") setTip("这会儿连不上语音服务。也可以点键盘上的 🎤 说话。", true);
-      else setTip("没听清，再试一次，或者点键盘上的 🎤 说话。", true);
+      const code = (event && event.error) || "";
+      const message = (event && event.message) || "";
+      note(`出错 ${code}${message ? ` · ${message}` : ""}`);
+      s.ended = true;
+      if (session !== s) return;
+      if (s.heard) return answer(s, "出错前听到的");
+      voiceError(s, code, message);
     };
     rec.onend = () => {
-      if (recognizer !== rec) return;
-      close();
-      // 有的浏览器只给中间结果、不给最终结果：说完了，也照听到的话查一次。
-      if (!answered && !speechError) {
-        if (heard) answer();
-        else setTip("没听清，再按一下说一次吧。", true);
-      }
+      note("结束");
+      s.ended = true;
+      if (session !== s) return;
+      // 有的浏览器只给中间结果、不给最终结果：说完了，也照听到的话查一次
+      if (s.heard) return answer(s, "结束时听到的");
+      missed(s);
     };
-    try { rec.start(); } catch (_) { close(); setTip("没启动成功，再按一下试试。", true); }
+    note("start()");
+    try { rec.start(); } catch (error) { return fail(s, `start() 出错 ${(error && error.message) || error}`); }
+    later(s, () => { if (session === s && s.phase === "starting") fail(s, "等了很久也没开始听"); }, T.startMax);
+  }
+
+  // 正在听的时候又按了一下
+  function tapAgain(s) {
+    voiceNote(`#${s.id} 又按了一下（${s.phase}）`);
+    if (s.phase === "listening") {
+      if (s.heard) return answer(s, "按键说完了");
+      if (!IOS) { try { s.rec.stop(); } catch (_) {} return; } // 电脑上：停下来等结果
+      return setTip("我在听呢，说完停一下就好。", true);
+    }
+    if (!IOS && s.phase === "starting") { finish(s, "abort"); return startListening(); } // 电脑上：重新来
+    setTip("听到「你说，我在听」，再开口说。", true);
+  }
+
+  function answer(s, why) {
+    if (s.answered || !s.heard) return;
+    s.answered = true;
+    misses = 0;
+    voiceNote(`#${s.id} 去查（${why}）`);
+    const text = s.heard;
+    finish(s);
+    ask(text);
+  }
+
+  // 收起这一次：电脑上照常停下；iPad 上永远不掐断（掐断过一次，之后就一直聋），让它自己结束
+  function finish(s, how) {
+    if (s.phase === "done") return;
+    s.phase = "done";
+    s.timers.forEach((id) => window.clearTimeout(id));
+    s.timers = [];
+    if (session === s) { session = null; micUi("idle"); }
+    if (!IOS && s.rec && !s.ended) { try { s.rec[how || "stop"](); } catch (_) {} }
+  }
+
+  // 这一次什么也没听到。iPad 上连着两次，多半是系统「聋」了，改用键盘听写
+  function missed(s) {
+    finish(s);
+    if (IOS && ++misses >= 2) return fail(s, "连着两次什么也没听到");
+    setTip("没听清，再按一下说一次吧。", true);
+  }
+
+  function fail(s, why, said) {
+    if (why) voiceNote(`#${s.id} ${why}`);
+    finish(s, "abort");
+    failures += 1;
+    misses = 0;
+    if (!IOS) return setTip(`没启动成功，再按一下试试。${said ? `（${said}）` : ""}`, true);
+    keyboardUntil = Date.now() + T.keyboard;
+    setTip(`麦克风这会儿不灵${said ? `（iPad 回话：${said}）` : ""}。再按一下麦克风，用键盘上的 🎤 说话，说完点「找一找」。${failures >= 2 ? "一直这样的话，把「问字」从后台划掉再打开。" : ""}`, true);
+  }
+
+  function voiceError(s, code, message) {
+    const said = `${code}${message ? ` · ${message}` : ""}`;
+    if (code === "no-speech" || code === "aborted") return missed(s);
+    if (IOS && ["not-allowed", "service-not-allowed", "audio-capture"].includes(code)) return fail(s, "", said);
+    finish(s);
+    if (code === "not-allowed" || code === "service-not-allowed") setTip(`需要允许使用麦克风才能直接说。也可以点键盘上的 🎤 说话。（${said}）`, true);
+    else if (code === "network") setTip(`这会儿连不上语音服务。也可以点键盘上的 🎤 说话。（${said}）`, true);
+    else setTip(`没听清，再试一次，或者点键盘上的 🎤 说话。${said ? `（${said}）` : ""}`, true);
   }
 
   // ---------- 事件 ----------
@@ -630,8 +779,16 @@
   });
   els.historyButton.addEventListener("click", openHistory);
   els.sheet.addEventListener("click", (event) => { if (event.target.closest("[data-close]")) closeSheet(); });
-  document.addEventListener("visibilitychange", () => { if (document.hidden) { if (recognizer) recognizer.abort(); window.speechSynthesis && window.speechSynthesis.cancel(); } });
-  window.addEventListener("wenzi:viewchange", () => { if (recognizer && !listening) return; if (recognizer) recognizer.stop(); });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) return;
+    if (session) { voiceNote(`#${session.id} 页面切到后台`); finish(session, "abort"); }
+    if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch (_) {} }
+  });
+  // 换页签时还在听：电脑上停下来（照听到的查）；iPad 上不掐断，让它自己说完
+  window.addEventListener("wenzi:viewchange", () => {
+    if (IOS || !session || session.phase !== "listening" || !session.rec) return;
+    try { session.rec.stop(); } catch (_) {}
+  });
 
   // 课本里的字，空闲时把笔顺数据预先拉一遍（Service Worker 会缓存），断网也能看
   function warmStrokes() {

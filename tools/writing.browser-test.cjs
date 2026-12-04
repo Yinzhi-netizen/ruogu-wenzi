@@ -341,6 +341,110 @@ let browser;
   assert.equal(corpus.loadedOldSource, false);
   assert.deepEqual(errors, []);
   await context.close();
+  // ---------- iPad：iOS / iPadOS 27 的系统语音毛病（WebKit bug 321436）----------
+  // 每次先读「你说，我在听」、读完才开始听；页面永远不 stop()/abort()；上一次没结束先等它；聋了改用键盘 🎤 听写。
+  const ipad = await browser.newContext({ viewport: { width: 1024, height: 768 }, hasTouch: true, reducedMotion: "reduce", userAgent: "Mozilla/5.0 (iPad; CPU OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1" });
+  await ipad.addInitScript(() => {
+    window.WENZI_VOICE_TIMING = { cueGap: 30, cueMax: 800, settle: 600, startMax: 1500, silence: 300, listenMax: 900, keyboard: 1500 };
+    window.__spoken = []; window.__recs = [];
+    window.SpeechSynthesisUtterance = function (text) { this.text = text; };
+    Object.defineProperty(window, "speechSynthesis", { value: { speaking: false, pending: false, cancel() {}, getVoices() { return []; }, speak(u) { window.__spoken.push(u.text); setTimeout(() => u.onend && u.onend(), 20); } } });
+    class FakeRecognition {
+      constructor() { this.calls = []; window.__recs.push(this); }
+      start() { this.calls.push("start"); }
+      stop() { this.calls.push("stop"); }
+      abort() { this.calls.push("abort"); }
+    }
+    window.SpeechRecognition = FakeRecognition;
+    window.webkitSpeechRecognition = FakeRecognition;
+  });
+  const pad = await ipad.newPage();
+  const padErrors = [];
+  pad.on("pageerror", e => padErrors.push(e.message));
+  const padText = selector => pad.locator(selector).evaluate(node => { const copy = node.cloneNode(true); copy.querySelectorAll("rt,rp").forEach(el => el.remove()); return copy.textContent; });
+  const fire = (index, type, payload) => pad.evaluate(({ index, type, payload }) => {
+    const rec = window.__recs[index];
+    if (type === "result") { const r = [{ transcript: payload.text }]; r.isFinal = payload.final; rec.onresult({ results: [r] }); }
+    else if (type === "error") rec.onerror(payload);
+    else rec["on" + type]();
+  }, { index, type, payload });
+  const waitRec = count => pad.waitForFunction(n => window.__recs.length >= n && window.__recs[n - 1].calls.includes("start"), count);
+  await pad.goto(url);
+  // 第一次：先读提示语，读完才开始听；说完整句问字，落到「冒」的田字格
+  await pad.locator("#micButton").tap();
+  assert.equal(await pad.locator("#micLabel").innerText(), "准备听…");
+  assert.deepEqual(await pad.evaluate(() => window.__spoken), ["你说，我在听"]);
+  await waitRec(1);
+  await fire(0, "start");
+  assert.equal(await pad.locator("#micLabel").innerText(), "我在听…");
+  await fire(0, "result", { text: "冒着缕缕轻烟的冒", final: false });
+  await fire(0, "result", { text: "冒着缕缕轻烟的冒怎么写", final: true });
+  await pad.locator("#gridBox svg").first().waitFor();
+  assert.match(await padText("#result .said"), /冒着缕缕轻烟/);
+  assert.equal(await pad.locator("#micLabel").innerText(), "按一下，说话");
+  await fire(0, "end");
+  // 页签照常能点
+  await pad.locator("[data-view='synonyms']").first().tap();
+  await pad.waitForFunction(() => WENZI_WRITING.getView() === "synonyms");
+  // 第二次：又先读一遍提示语、换一个新的识别对象；听的时候切页签也不掐断
+  await pad.locator("#micButton").tap();
+  await waitRec(2);
+  assert.equal(await pad.evaluate(() => window.__spoken.filter(t => t === "你说，我在听").length), 2);
+  await fire(1, "start");
+  await pad.locator("[data-view='characters']").first().tap();
+  await pad.locator("[data-view='synonyms']").first().tap();
+  await fire(1, "result", { text: "可爱的近义词有哪些", final: true });
+  assert.match(await padText("#writingResult"), /惹人喜爱/);
+  await fire(1, "end");
+  // 第三次：说了一半再按一下 = 说完了，马上查，不掐断
+  await pad.locator("#micButton").tap();
+  await waitRec(3);
+  await fire(2, "start");
+  await fire(2, "result", { text: "高兴", final: false });
+  await pad.locator("#micButton").tap();
+  assert.match(await padText("#writingResult"), /开心/);
+  // 第四次：上一次还没自己结束，先等它结束再开始听
+  await pad.locator("#micButton").tap();
+  await pad.waitForFunction(() => window.__spoken.length === 4);
+  await pad.waitForTimeout(150);
+  assert.equal(await pad.evaluate(() => window.__recs.length), 3);
+  await fire(2, "end");
+  await waitRec(4);
+  await fire(3, "start");
+  // 只给中间结果、不给最终结果：停顿一会儿就照听到的查
+  await fire(3, "result", { text: "安静", final: false });
+  await pad.waitForFunction(() => { const h = document.querySelector("#writingResult .word-heading h2"); if (!h) return false; const c = h.cloneNode(true); c.querySelectorAll("rt,rp").forEach(e => e.remove()); return /安静/.test(c.textContent); });
+  await fire(3, "end");
+  // 「聋」了：开始听了却一个字也没听到 → 提示改用键盘；接下来按麦克风直接打开键盘，不再开新的识别
+  await pad.locator("#micButton").tap();
+  await waitRec(5);
+  await fire(4, "start");
+  await pad.waitForFunction(() => /麦克风这会儿不灵/.test(document.getElementById("askTip").textContent));
+  assert.equal(await pad.locator("#micLabel").innerText(), "按一下，说话");
+  await pad.locator("#micButton").tap();
+  assert.equal(await pad.evaluate(() => document.activeElement && document.activeElement.id), "askInput");
+  assert.match(await pad.locator("#askTip").innerText(), /🎤/);
+  assert.equal(await pad.evaluate(() => window.__recs.length), 5);
+  // 过一阵再按，又试麦克风（聋的那次没结束，等满时限才开始）；这回 iPad 直接回「不允许」，提示里带上 iPad 的原话
+  await pad.waitForTimeout(1600);
+  await pad.locator("#micButton").tap();
+  await waitRec(6);
+  await fire(5, "error", { error: "service-not-allowed", message: "Speech recognition service is not available" });
+  const padTip = await pad.locator("#askTip").innerText();
+  assert.match(padTip, /service-not-allowed/);
+  assert.match(padTip, /从后台划掉/);
+  // 整个过程页面一次也没有 stop()/abort()
+  assert.deepEqual(await pad.evaluate(() => window.__recs.map(r => r.calls.join(","))), ["start", "start", "start", "start", "start", "start"]);
+  // 语音记录：在「我问过的字」里能看到、能复制
+  await pad.locator("#historyButton").tap();
+  await pad.locator(".voice-log summary").tap();
+  const padLog = await pad.locator(".voice-log pre").innerText();
+  assert.match(padLog, /#1 按麦克风/);
+  assert.match(padLog, /提示语读完/);
+  assert.match(padLog, /上一次还没结束，不等了/);
+  assert.match(padLog, /service-not-allowed · Speech recognition service is not available/);
+  assert.deepEqual(padErrors, []);
+  await ipad.close();
   // 真正的离线检查：安装本应用的缓存后断网重载。
   const offlineContext = await browser.newContext({ serviceWorkers: "allow" });
   const offlinePage = await offlineContext.newPage();
@@ -366,5 +470,5 @@ let browser;
   assert.equal(await offlinePage.locator("#result .char-cell").count(), 2);
   assert.match(await offlinePage.locator("#result .word-syn").evaluate(node => { const copy = node.cloneNode(true); copy.querySelectorAll("rt,rp").forEach(el => el.remove()); return copy.textContent; }), /强烈/);
   await offlineContext.close();
-  console.log(JSON.stringify({ ok: true, tested: "默认页签为问字、词典查询与浏览、楷体实际加载、语音路由、朗读、拼音、词袋重载、查字笔顺、整词问字（田字格＋近义词，含离线）、旧记录保留、存储异常、离线、三种屏幕", qaDir }));
+  console.log(JSON.stringify({ ok: true, tested: "默认页签为问字、词典查询与浏览、楷体实际加载、语音路由、iPad 语音（先读提示语、不掐断、等上一次结束、聋了改键盘）、朗读、拼音、词袋重载、查字笔顺、整词问字（田字格＋近义词，含离线）、旧记录保留、存储异常、离线、三种屏幕", qaDir }));
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => { if (browser) await browser.close(); server.close(); });
