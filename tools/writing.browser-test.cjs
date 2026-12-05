@@ -342,13 +342,30 @@ let browser;
   assert.deepEqual(errors, []);
   await context.close();
   // ---------- iPad：iOS / iPadOS 27 的系统语音毛病（WebKit bug 321436）----------
-  // 打开后的头一回不读提示语；之后每次先读「准备一下」、读完才开始听；页面永远不 stop()/abort()；上一次没结束先等它；聋了改用键盘 🎤 听写。
+  // 头一回不读提示语；之后查完上一个字先说「查到啦」（下一回按了就直接听），没提前读过才读「说吧」；页面永远不 stop()/abort()；
+  // 上一次没结束先等它；聋了改用键盘 🎤 听写；「按了就能说」不成自动关掉，读完「说吧」还是聋就换回长的那句。
   const ipadInit = () => {
-    window.WENZI_VOICE_TIMING = { cueGap: 30, cueMax: 800, settle: 2000, startMax: 1500, silence: 300, listenMax: 900, keyboard: 1500 };
+    window.WENZI_VOICE_TIMING = { cueGap: 30, cueMax: 3000, primeStart: 150, settle: 2000, startMax: 1500, silence: 300, listenMax: 900, listenHard: 1500, keyboard: 1500 };
     window.__spoken = []; window.__recs = []; window.__utter = null;
     window.SpeechSynthesisUtterance = function (text) { this.text = text; };
-    // 朗读由测试手动结束（window.__utter.onend()），好看清「读的时候」和「读完之后」各是什么状态
-    Object.defineProperty(window, "speechSynthesis", { value: { speaking: false, pending: false, cancel() {}, getVoices() { return []; }, speak(u) { window.__spoken.push(u.text); window.__utter = u; } } });
+    // 模仿 iPad 的规矩：页面里头一回朗读必须发生在按键事件里；不在按键里读的这一句被悄悄吞掉（不出声、也没有事件）
+    window.__ttsLocked = true; window.__gesture = false;
+    window.addEventListener("click", () => { window.__gesture = true; }, true);
+    window.addEventListener("click", () => { window.__gesture = false; });
+    // 朗读由测试手动结束（window.__utter.onend()），好看清「读的时候」和「读完之后」各是什么状态。
+    // 念着的时候 speaking 是真的；cancel() 像 iPad 一样，当场给正在念的这一句报「被打断」
+    const synth = {
+      speaking: false, cancels: 0,
+      cancel() { this.cancels += 1; const u = window.__utter; window.__utter = null; if (!this.stuck) this.speaking = false; if (u && u.onerror) u.onerror({ error: "canceled" }); },
+      getVoices() { return []; },
+      speak(u) {
+        if (window.__ttsLocked && !window.__gesture) return;
+        window.__ttsLocked = false; window.__spoken.push(u.text); window.__utter = u; this.speaking = true; if (u.onstart) u.onstart();
+        const stop = fn => event => { window.__utter = null; this.speaking = Boolean(this.stuck); if (fn) return fn(event); };
+        u.onend = stop(u.onend); u.onerror = stop(u.onerror);
+      },
+    };
+    Object.defineProperty(window, "speechSynthesis", { value: synth });
     class FakeRecognition {
       constructor() { this.calls = []; window.__recs.push(this); }
       start() { this.calls.push("start"); }
@@ -359,181 +376,376 @@ let browser;
     window.webkitSpeechRecognition = FakeRecognition;
   };
   const ipadUA = "Mozilla/5.0 (iPad; CPU OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1";
-  const ipad = await browser.newContext({ viewport: { width: 1024, height: 768 }, hasTouch: true, reducedMotion: "reduce", userAgent: ipadUA });
-  await ipad.addInitScript(ipadInit);
-  const pad = await ipad.newPage();
-  const padErrors = [];
-  pad.on("pageerror", e => padErrors.push(e.message));
-  const padText = selector => pad.locator(selector).evaluate(node => { const copy = node.cloneNode(true); copy.querySelectorAll("rt,rp").forEach(el => el.remove()); return copy.textContent; });
-  const fire = (index, type, payload) => pad.evaluate(({ index, type, payload }) => {
-    const rec = window.__recs[index];
-    if (type === "result") { const r = [{ transcript: payload.text }]; r.isFinal = payload.final; rec.onresult({ results: [r] }); }
-    else if (type === "error") rec.onerror(payload);
-    else rec["on" + type]();
-  }, { index, type, payload });
-  const waitRec = count => pad.waitForFunction(n => window.__recs.length >= n && window.__recs[n - 1].calls.includes("start"), count);
-  const spoken = () => pad.evaluate(() => window.__spoken);
-  const said = () => pad.evaluate(() => window.__utter.onend());
-  const label = () => pad.locator("#micLabel").innerText();
-  await pad.goto(url);
-  assert.equal(await label(), "按了变红就说");
-  // 头一回：不读提示语，直接打开麦克风（bug 里每一份报告，头一回都是好的）；说完整句问字，落到「冒」的田字格
-  await pad.locator("#micButton").tap();
-  assert.equal(await label(), "打开麦克风…");
-  await waitRec(1);
-  assert.deepEqual(await spoken(), []);
-  await fire(0, "start");
-  assert.equal(await label(), "我在听…");
-  await fire(0, "result", { text: "冒着缕缕轻烟的冒", final: false });
-  await fire(0, "result", { text: "冒着缕缕轻烟的冒怎么写", final: true });
-  await pad.locator("#gridBox svg").first().waitFor();
-  assert.match(await padText("#result .said"), /冒着缕缕轻烟/);
-  assert.equal(await label(), "按了变红就说");
-  await fire(0, "end");
+  const QUICK = "ruogu-wenzi-quick-voice-v1", CUE = "ruogu-wenzi-voice-cue-v1";
+  const WAIT = /打开后头一回 \d+\.\d 秒，之后( \d+\.\d 秒|还没量)/;
+  const openPad = async (extra) => {
+    const ctx = await browser.newContext({ viewport: { width: 1024, height: 768 }, hasTouch: true, reducedMotion: "reduce", userAgent: ipadUA });
+    await ctx.addInitScript(ipadInit);
+    if (extra) await ctx.addInitScript(extra);
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    const fire = (index, type, payload) => page.evaluate(({ index, type, payload }) => {
+      const rec = window.__recs[index];
+      if (type === "result") { const r = [{ transcript: payload.text }]; r.isFinal = payload.final; rec.onresult({ results: [r] }); }
+      else if (type === "error") rec.onerror(payload);
+      else rec["on" + type]();
+    }, { index, type, payload });
+    return {
+      ctx, page, errors, fire,
+      tap: () => page.locator("#micButton").tap(),
+      waitRec: count => page.waitForFunction(n => window.__recs.length >= n && window.__recs[n - 1].calls.includes("start"), count),
+      recs: () => page.evaluate(() => window.__recs.length),
+      calls: () => page.evaluate(() => window.__recs.map(r => r.calls.join(","))),
+      spoken: () => page.evaluate(() => window.__spoken),
+      last: async () => (await page.evaluate(() => window.__spoken)).pop(),
+      said: () => page.evaluate(() => window.__utter.onend()),
+      label: () => page.locator("#micLabel").innerText(),
+      tip: () => page.locator("#askTip").innerText(),
+      text: selector => page.locator(selector).evaluate(node => { const copy = node.cloneNode(true); copy.querySelectorAll("rt,rp").forEach(el => el.remove()); return copy.textContent; }),
+      store: key => page.evaluate(k => localStorage.getItem(k), key),
+      logHas: text => page.waitForFunction(t => (localStorage.getItem("ruogu-wenzi-voicelog-v1") || "").includes(t), text),
+      synth: () => page.evaluate(() => ({ speaking: window.speechSynthesis.speaking, cancels: window.speechSynthesis.cancels })),
+    };
+  };
+  const headingIs = (pad, word) => pad.page.waitForFunction(w => { const h = document.querySelector("#writingResult .word-heading h2"); if (!h) return false; const c = h.cloneNode(true); c.querySelectorAll("rt,rp").forEach(e => e.remove()); return new RegExp(w).test(c.textContent); }, word);
+  const pad = await openPad();
+  await pad.page.goto(url);
+  assert.equal(await pad.label(), "按了变红就说");
+  // ① 头一回：不读提示语，直接打开麦克风（bug 里每一份报告，头一回都是好的）；说完整句问字，落到「冒」的田字格
+  await pad.tap();
+  assert.equal(await pad.label(), "打开麦克风…");
+  await pad.waitRec(1);
+  assert.deepEqual(await pad.spoken(), []);
+  await pad.fire(0, "start");
+  assert.equal(await pad.label(), "我在听…");
+  assert.equal(await pad.page.evaluate(() => typeof JSON.parse(localStorage.getItem("ruogu-wenzi-voice-timing-v1")).first), "number");
+  await pad.fire(0, "result", { text: "冒着缕缕轻烟的冒", final: false });
+  await pad.fire(0, "result", { text: "冒着缕缕轻烟的冒怎么写", final: true });
+  await pad.page.locator("#gridBox svg").first().waitFor();
+  assert.match(await pad.text("#result .said"), /冒着缕缕轻烟/);
+  assert.equal(await pad.label(), "按了变红就说");
+  // 识别自己结束 → 想提前读「查到啦」。可页面里还没在按键时朗读过，这一句被 iPad 悄悄吞了：等一小会儿没动静就作废，不挂在那里
+  await pad.fire(0, "end");
+  await pad.page.waitForFunction(() => /提前读没成（没开口）/.test(localStorage.getItem("ruogu-wenzi-voicelog-v1")));
+  assert.deepEqual(await pad.spoken(), []);
   // 页签照常能点
-  await pad.locator("[data-view='synonyms']").first().tap();
-  await pad.waitForFunction(() => WENZI_WRITING.getView() === "synonyms");
-  // 第二次：先读一遍「准备一下」（这时候还没开识别），读完换一个新的识别对象；听的时候切页签也不掐断
-  await pad.locator("#micButton").tap();
-  assert.equal(await label(), "准备听…");
-  assert.deepEqual(await spoken(), ["准备一下"]);
-  await pad.waitForTimeout(120);
-  assert.equal(await pad.evaluate(() => window.__recs.length), 1);
-  await said();
-  await waitRec(2);
-  assert.equal(await label(), "打开麦克风…");
-  await fire(1, "start");
-  await pad.locator("[data-view='characters']").first().tap();
-  await pad.locator("[data-view='synonyms']").first().tap();
-  await fire(1, "result", { text: "可爱的近义词有哪些", final: true });
-  assert.match(await padText("#writingResult"), /惹人喜爱/);
-  await fire(1, "end");
-  // 第三次：说了一半再按一下 = 说完了，马上查，不掐断
-  await pad.locator("#micButton").tap();
-  await said();
-  await waitRec(3);
-  await fire(2, "start");
-  await fire(2, "result", { text: "高兴", final: false });
-  await pad.locator("#micButton").tap();
-  assert.match(await padText("#writingResult"), /开心/);
-  // 第四次：提示语照读，但上一次还没自己结束，等它结束才开始听（两件事同时等，不是先后等）
-  await pad.locator("#micButton").tap();
-  assert.deepEqual(await spoken(), ["准备一下", "准备一下", "准备一下"]);
-  await said();
-  await pad.waitForTimeout(150);
-  assert.equal(await pad.evaluate(() => window.__recs.length), 3);
-  await fire(2, "end");
-  await waitRec(4);
-  await fire(3, "start");
+  await pad.page.locator("[data-view='synonyms']").first().tap();
+  await pad.page.waitForFunction(() => WENZI_WRITING.getView() === "synonyms");
+  // ② 第二回：先读「说吧」（这时候还没开识别），读完换一个新的识别对象；听的时候切页签也不掐断
+  await pad.tap();
+  assert.equal(await pad.label(), "准备听…");
+  assert.match(await pad.tip(), /「说吧」/);
+  assert.deepEqual(await pad.spoken(), ["说吧"]);
+  await pad.page.waitForTimeout(120);
+  assert.equal(await pad.recs(), 1);
+  await pad.said();
+  await pad.waitRec(2);
+  assert.equal(await pad.label(), "打开麦克风…");
+  await pad.fire(1, "start");
+  await pad.page.locator("[data-view='characters']").first().tap();
+  await pad.page.locator("[data-view='synonyms']").first().tap();
+  await pad.fire(1, "result", { text: "可爱的近义词有哪些", final: true });
+  assert.match(await pad.text("#writingResult"), /惹人喜爱/);
+  // 识别自己结束之后，趁孩子看结果，把下一回的提示语提前读了（这回页面里朗读过了，读得出来）
+  await pad.fire(1, "end");
+  assert.deepEqual(await pad.spoken(), ["说吧", "查到啦"]);
+  assert.equal(await pad.label(), "按了变红就说");
+  await pad.said();
+  // ③ 第三回：按下去不读提示语，直接打开麦克风；真听进了字 → 记下「按了就能说」在这台 iPad 上成了
+  await pad.tap();
+  assert.equal(await pad.label(), "打开麦克风…");
+  await pad.waitRec(3);
+  assert.deepEqual(await pad.spoken(), ["说吧", "查到啦"]);
+  await pad.fire(2, "start");
+  await pad.fire(2, "result", { text: "绿地的绿", final: true });
+  await pad.page.locator("#gridBox svg").first().waitFor();
+  assert.equal(await pad.store(QUICK), "ok");
+  // 家长在「我问过的字」里看得到：成了、量到的等待
+  await pad.page.locator("#historyButton").tap();
+  assert.equal(await pad.page.locator("#quickVoice").isChecked(), true);
+  const okNote = await pad.page.locator("#quickNote").innerText();
+  assert.match(okNote, /试过了，成了/);
+  assert.match(await pad.page.locator("#sheetBody").innerText(), WAIT);
+  await pad.page.locator(".sheet-close").tap();
+  // ④ 「查到啦」还在读就按了麦克风：不重读，等它读完才开始听
+  await pad.fire(2, "end");
+  assert.deepEqual(await pad.spoken(), ["说吧", "查到啦", "查到啦"]);
+  await pad.tap();
+  assert.equal(await pad.label(), "准备听…");
+  assert.match(await pad.tip(), /「查到啦」/);
+  await pad.page.waitForTimeout(150);
+  assert.equal(await pad.recs(), 3);
+  assert.equal((await pad.spoken()).length, 3);
+  await pad.said();
+  await pad.waitRec(4);
+  assert.equal(await pad.label(), "打开麦克风…");
+  // 听的时候切到近义词页签（不掐断）；说了一半再按一下 = 说完了，马上查
+  await pad.fire(3, "start");
+  await pad.page.locator("[data-view='synonyms']").first().tap();
+  await pad.page.waitForFunction(() => WENZI_WRITING.getView() === "synonyms");
+  await pad.fire(3, "result", { text: "高兴", final: false });
+  await pad.tap();
+  assert.match(await pad.text("#writingResult"), /开心/);
+  // ⑤ 等它读完的时候「查到啦」被打断了（比如切去后台又回来）：这一回照常读提示语，不干等
+  await pad.fire(3, "end");
+  assert.equal(await pad.last(), "查到啦");
+  await pad.tap();
+  assert.equal(await pad.label(), "准备听…");
+  await pad.page.evaluate(() => window.__utter.onerror({ error: "canceled" }));
+  await pad.page.waitForFunction(() => window.__spoken[window.__spoken.length - 1] === "说吧");
+  assert.equal(await pad.label(), "准备听…");
+  assert.equal(await pad.recs(), 4);
+  await pad.said();
+  await pad.waitRec(5);
   // 只给中间结果、不给最终结果：停顿一会儿就照听到的查
-  await fire(3, "result", { text: "安静", final: false });
-  await pad.waitForFunction(() => { const h = document.querySelector("#writingResult .word-heading h2"); if (!h) return false; const c = h.cloneNode(true); c.querySelectorAll("rt,rp").forEach(e => e.remove()); return /安静/.test(c.textContent); });
-  await fire(3, "end");
-  // 「聋」了：开始听了却一个字也没听到 → 提示改用键盘；接下来按麦克风直接打开键盘，不再开新的识别
-  await pad.locator("#micButton").tap();
-  await said();
-  await waitRec(5);
-  await fire(4, "start");
-  await pad.waitForFunction(() => /麦克风这会儿不灵/.test(document.getElementById("askTip").textContent));
-  assert.equal(await label(), "按了变红就说");
-  await pad.locator("#micButton").tap();
-  assert.equal(await pad.evaluate(() => document.activeElement && document.activeElement.id), "askInput");
-  assert.match(await pad.locator("#askTip").innerText(), /🎤/);
-  assert.equal(await pad.evaluate(() => window.__recs.length), 5);
-  // 过一阵再按，又试麦克风（聋的那次没结束，等满时限才开始）；这回 iPad 直接回「不允许」，提示里带上 iPad 的原话
-  await pad.waitForTimeout(1600);
-  await pad.locator("#micButton").tap();
-  await said();
-  await waitRec(6);
-  await fire(5, "error", { error: "service-not-allowed", message: "Speech recognition service is not available" });
-  const padTip = await pad.locator("#askTip").innerText();
+  await pad.fire(4, "start");
+  await pad.fire(4, "result", { text: "安静", final: false });
+  await headingIs(pad, "安静");
+  // ⑥ 上一次查完了但还没自己结束：提示语照读，等它结束才开始听（两件事同时等，不是先后等）
+  await pad.tap();
+  assert.equal(await pad.last(), "说吧");
+  await pad.said();
+  await pad.page.waitForTimeout(150);
+  assert.equal(await pad.recs(), 5);
+  await pad.fire(4, "end");
+  await pad.waitRec(6);
+  await pad.fire(5, "start");
+  await pad.fire(5, "result", { text: "可爱的近义词有哪些", final: true });
+  await pad.page.waitForFunction(() => /惹人喜爱/.test(document.getElementById("writingResult").textContent));
+  await pad.fire(5, "end");
+  assert.equal(await pad.last(), "查到啦");
+  await pad.said();
+  // ⑦ 「聋」了：没等提示语就开始听，却一个字也没听到。先只换一句提示、不收（分不清是孩子还没开口还是聋了，这会儿开口照样听得进）；
+  //    孩子说了却没反应、又按了一下 → 这才是聋：「按了就能说」自动关掉，提示里说明要划掉重开；接下来按麦克风直接打开键盘，不再开新的识别
+  await pad.tap();
+  await pad.waitRec(7);
+  assert.equal((await pad.spoken()).length, 7);
+  await pad.fire(6, "start");
+  await pad.page.waitForFunction(() => /还没听到声音/.test(document.getElementById("askTip").textContent));
+  assert.equal(await pad.label(), "我在听…");
+  assert.equal(await pad.store(QUICK), "ok");
+  await pad.tap();
+  await pad.page.waitForFunction(() => /麦克风这会儿不灵/.test(document.getElementById("askTip").textContent));
+  assert.match(await pad.tip(), /从后台划掉再打开（打开后照旧等提示语）/);
+  assert.equal(await pad.store(QUICK), "failed");
+  assert.equal(await pad.label(), "按了变红就说");
+  await pad.tap();
+  assert.equal(await pad.page.evaluate(() => document.activeElement && document.activeElement.id), "askInput");
+  assert.match(await pad.tip(), /🎤/);
+  assert.equal(await pad.recs(), 7);
+  // ⑧ 过一阵再按，又试麦克风（聋的那次没结束，等满时限才开始）。关掉之后照旧读「说吧」，这回 iPad 直接回「不允许」
+  //    → 读完「说吧」还是不灵，这台 iPad 以后改读「准备一下」；提示里带上 iPad 的原话
+  await pad.page.waitForTimeout(1600);
+  await pad.tap();
+  assert.equal(await pad.last(), "说吧");
+  await pad.said();
+  await pad.waitRec(8);
+  await pad.fire(7, "error", { error: "service-not-allowed", message: "Speech recognition service is not available" });
+  const padTip = await pad.tip();
   assert.match(padTip, /service-not-allowed/);
   assert.match(padTip, /从后台划掉/);
+  assert.equal(await pad.store(CUE), "long");
+  // ⑨ 再按：读的是长的那句
+  await pad.page.waitForTimeout(1600);
+  await pad.tap();
+  assert.match(await pad.tip(), /「准备一下」/);
+  assert.equal(await pad.last(), "准备一下");
+  await pad.said();
+  await pad.waitRec(9);
+  await pad.fire(8, "start");
+  await pad.fire(8, "result", { text: "高兴", final: true });
+  await pad.fire(8, "end");
+  assert.equal((await pad.spoken()).length, 9); // 关着：查完不再说「查到啦」
   // 整个过程页面一次也没有 stop()/abort()
-  assert.deepEqual(await pad.evaluate(() => window.__recs.map(r => r.calls.join(","))), ["start", "start", "start", "start", "start", "start"]);
-  // 语音记录：在「我问过的字」里能看到、能复制；每一步带「按下之后过了多少毫秒」
-  await pad.locator("#historyButton").tap();
-  await pad.locator(".voice-log summary").tap();
-  const padLog = await pad.locator(".voice-log pre").innerText();
+  assert.deepEqual(await pad.calls(), Array(9).fill("start"));
+  // 语音记录：在「我问过的字」里能看到、能复制；每一步带「按下之后过了多少毫秒」。家长也看得到「没成」和量到的等待，还能重新打开
+  await pad.page.locator("#historyButton").tap();
+  assert.equal(await pad.page.locator("#quickVoice").isChecked(), false);
+  const failedNote = await pad.page.locator("#quickNote").innerText();
+  assert.match(failedNote, /没成，已经自动关掉/);
+  assert.match(await pad.page.locator("#sheetBody").innerText(), WAIT);
+  assert.match(await pad.page.locator("#sheetBody").innerText(), /现在读「准备一下」/);
+  await pad.page.locator(".voice-log summary").tap();
+  // 窗口里只列最近 60 条（复制出去的是全量），所以对着本机的完整记录核对
+  assert.match(await pad.page.locator(".voice-log pre").innerText(), /service-not-allowed · Speech recognition service is not available/);
+  const padLog = await pad.page.evaluate(() => JSON.parse(localStorage.getItem("ruogu-wenzi-voicelog-v1")).join(" / "));
   assert.match(padLog, /#1 \+\d+ms 按麦克风｜头一回，不读提示语/);
   assert.match(padLog, /#2 \+\d+ms 提示语读完/);
+  assert.match(padLog, /提前读没成（没开口）/);
+  assert.match(padLog, /「按了就能说」成了/);
+  assert.match(padLog, /「查到啦」还在读，等它读完/);
+  assert.match(padLog, /「查到啦」没读完，改读提示语/);
   assert.match(padLog, /上一次还没结束，不等了/);
+  assert.match(padLog, /读完「说吧」还是不灵/);
+  assert.match(padLog, /「按了就能说」没成，已自动关掉/);
+  assert.match(padLog, /提示之后又按了一下，还是一个字也没听到/);
   assert.match(padLog, /service-not-allowed · Speech recognition service is not available/);
-  // 实验开关只在 iPad 上出现；默认没打开
-  assert.equal(await pad.locator("#quickVoice").count(), 1);
-  assert.equal(await pad.locator("#quickVoice").isChecked(), false);
-  assert.deepEqual(padErrors, []);
-  await ipad.close();
-  // ---------- iPad「按了就能说」（实验）：查完上一个字就把提示语提前读了，下一次按了就直接听 ----------
-  const quickIpad = await browser.newContext({ viewport: { width: 1024, height: 768 }, hasTouch: true, reducedMotion: "reduce", userAgent: ipadUA });
-  await quickIpad.addInitScript(ipadInit);
-  await quickIpad.addInitScript(() => localStorage.setItem("ruogu-wenzi-quick-voice-v1", "on"));
-  const quickPad = await quickIpad.newPage();
-  const quickErrors = [];
-  quickPad.on("pageerror", e => quickErrors.push(e.message));
-  const quickFire = (index, type, payload) => quickPad.evaluate(({ index, type, payload }) => {
-    const rec = window.__recs[index];
-    if (type === "result") { const r = [{ transcript: payload.text }]; r.isFinal = payload.final; rec.onresult({ results: [r] }); }
-    else if (type === "error") rec.onerror(payload);
-    else rec["on" + type]();
-  }, { index, type, payload });
-  const quickWaitRec = count => quickPad.waitForFunction(n => window.__recs.length >= n && window.__recs[n - 1].calls.includes("start"), count);
-  const quickSpoken = () => quickPad.evaluate(() => window.__spoken);
-  const quickSaid = () => quickPad.evaluate(() => window.__utter.onend());
-  await quickPad.goto(url);
-  assert.equal(await quickPad.locator("#quickVoice").count(), 0);
-  // 头一回：不读提示语
-  await quickPad.locator("#micButton").tap();
-  await quickWaitRec(1);
-  await quickFire(0, "start");
-  await quickFire(0, "result", { text: "蓝天的蓝", final: true });
-  await quickPad.locator("#gridBox svg").first().waitFor();
-  assert.deepEqual(await quickSpoken(), []);
-  // 识别自己结束之后，趁孩子看田字格，把下一句提示语提前读了
-  await quickFire(0, "end");
-  assert.deepEqual(await quickSpoken(), ["查到啦"]);
-  assert.equal(await quickPad.locator("#micLabel").innerText(), "按了变红就说");
-  await quickSaid();
-  // 第二次：按下去不读提示语，直接打开麦克风
-  await quickPad.locator("#micButton").tap();
-  assert.equal(await quickPad.locator("#micLabel").innerText(), "打开麦克风…");
-  await quickWaitRec(2);
-  assert.deepEqual(await quickSpoken(), ["查到啦"]);
-  await quickFire(1, "start");
-  await quickFire(1, "result", { text: "绿地的绿", final: true });
-  await quickFire(1, "end");
-  assert.deepEqual(await quickSpoken(), ["查到啦", "查到啦"]);
-  await quickSaid();
-  // 第三次：照样不用等，结果这次是聋的 → 实验自己关掉，这台 iPad 以后照旧等提示语；提示里说明要划掉重开
-  await quickPad.locator("#micButton").tap();
-  await quickWaitRec(3);
-  await quickFire(2, "start");
-  await quickPad.waitForFunction(() => /麦克风这会儿不灵/.test(document.getElementById("askTip").textContent));
-  const quickTip = await quickPad.locator("#askTip").innerText();
-  assert.match(quickTip, /从后台划掉再打开（打开后照旧等提示语）/);
-  assert.equal(await quickPad.evaluate(() => localStorage.getItem("ruogu-wenzi-quick-voice-v1")), "off");
-  // 关掉之后：再按麦克风，照旧先读「准备一下」
-  await quickPad.waitForTimeout(1600);
-  await quickPad.locator("#micButton").tap();
-  assert.deepEqual(await quickSpoken(), ["查到啦", "查到啦", "准备一下"]);
-  await quickSaid();
-  await quickWaitRec(4);
-  // 家长在「我问过的字」里能看到实验的结果，也能重新打开
-  await quickPad.locator("#historyButton").tap();
-  await quickPad.locator(".voice-log summary").tap();
-  assert.match(await quickPad.locator("#quickNote").innerText(), /没成，已经自动关掉/);
-  assert.equal(await quickPad.locator("#quickVoice").isChecked(), false);
-  await quickPad.locator("#quickVoice").check();
-  assert.equal(await quickPad.evaluate(() => localStorage.getItem("ruogu-wenzi-quick-voice-v1")), "on");
-  assert.match(await quickPad.locator("#quickNote").innerText(), /已打开/);
-  const quickLog = await quickPad.locator(".voice-log pre").innerText();
-  assert.match(quickLog, /提前读完了（\d+ 毫秒）/);
-  assert.match(quickLog, /｜提前读过提示语，不用等/);
-  assert.match(quickLog, /「按了就能说」没成，已自动关掉/);
-  assert.deepEqual(await quickPad.evaluate(() => window.__recs.map(r => r.calls.join(","))), ["start", "start", "start", "start"]);
-  assert.deepEqual(quickErrors, []);
-  await quickIpad.close();
-  await ipad.close();
+  await pad.page.locator("#quickVoice").check();
+  assert.equal(await pad.store(QUICK), "on");
+  assert.match(await pad.page.locator("#quickNote").innerText(), /已打开/);
+  assert.deepEqual(pad.errors, []);
+  await pad.ctx.close();
+  // ---------- iPad：家长关掉「按了就能说」→ 每回都读「说吧」，查完不再说「查到啦」 ----------
+  const offPad = await openPad(() => localStorage.setItem("ruogu-wenzi-quick-voice-v1", "off"));
+  await offPad.page.goto(url);
+  await offPad.tap();
+  await offPad.waitRec(1);
+  await offPad.fire(0, "start");
+  await offPad.fire(0, "result", { text: "蓝天的蓝", final: true });
+  await offPad.fire(0, "end");
+  await offPad.page.waitForTimeout(300);
+  assert.deepEqual(await offPad.spoken(), []);
+  await offPad.page.locator("#historyButton").tap();
+  assert.equal(await offPad.page.locator("#quickVoice").isChecked(), false);
+  assert.match(await offPad.page.locator("#quickNote").innerText(), /已关掉/);
+  await offPad.page.locator(".sheet-close").tap();
+  await offPad.tap();
+  assert.deepEqual(await offPad.spoken(), ["说吧"]);
+  await offPad.said();
+  await offPad.waitRec(2);
+  await offPad.fire(1, "start");
+  await offPad.fire(1, "result", { text: "绿地的绿", final: true });
+  await offPad.fire(1, "end");
+  await offPad.page.waitForTimeout(300);
+  assert.deepEqual(await offPad.spoken(), ["说吧"]);
+  await offPad.tap();
+  assert.deepEqual(await offPad.spoken(), ["说吧", "说吧"]);
+  await offPad.said();
+  await offPad.waitRec(3);
+  // 一直没人说话、也没再按：先提示，到点照「不灵」处理，不让麦克风干等
+  await offPad.fire(2, "start");
+  await offPad.page.waitForFunction(() => /还没听到声音/.test(document.getElementById("askTip").textContent));
+  assert.equal(await offPad.label(), "我在听…");
+  await offPad.page.waitForFunction(() => /麦克风这会儿不灵/.test(document.getElementById("askTip").textContent));
+  assert.equal(await offPad.label(), "按了变红就说");
+  assert.equal(await offPad.store(CUE), "long");
+  assert.deepEqual(await offPad.calls(), ["start", "start", "start"]);
+  assert.deepEqual(offPad.errors, []);
+  await offPad.ctx.close();
+  // ---------- iPad：查完头一个字马上又按（「查到啦」还没出声就被吞了）：这一回照常读「说吧」，不干等 ----------
+  const fastPad = await openPad(() => { window.WENZI_VOICE_TIMING.primeStart = 5000; }); // 这一段要试的正是「还挂着没作废」的时候按下去
+  await fastPad.page.goto(url);
+  await fastPad.tap();
+  await fastPad.waitRec(1);
+  await fastPad.fire(0, "start");
+  await fastPad.fire(0, "result", { text: "蓝天的蓝", final: true });
+  await fastPad.fire(0, "end");
+  await fastPad.tap();
+  assert.equal(await fastPad.label(), "准备听…");
+  assert.deepEqual(await fastPad.spoken(), ["说吧"]);
+  await fastPad.said();
+  await fastPad.waitRec(2);
+  assert.match(await fastPad.page.evaluate(() => localStorage.getItem("ruogu-wenzi-voicelog-v1")), /提前读没成（被打断）/);
+  // 孩子按了之后先没吭声：提示归提示，这回不收，等他开口照样听得进、照样查
+  await fastPad.fire(1, "start");
+  await fastPad.page.waitForFunction(() => /还没听到声音/.test(document.getElementById("askTip").textContent));
+  assert.equal(await fastPad.label(), "我在听…");
+  await fastPad.fire(1, "result", { text: "绿地的绿", final: true });
+  await fastPad.page.locator("#gridBox svg").first().waitFor();
+  assert.equal(await fastPad.label(), "按了变红就说");
+  await fastPad.fire(1, "end");
+  assert.deepEqual(await fastPad.calls(), ["start", "start"]);
+  assert.deepEqual(fastPad.errors, []);
+  await fastPad.ctx.close();
+  // ---------- iPad：问字自己念的声音（点了词的读音、「写对啦」）和听相遇的时候 ----------
+  // 作废一句被 iPad 吞了的「查到啦」，不能掐掉孩子正在听的读音（超时兜底的那一下也一样）；查完时有读音在念，这一回不提前读；
+  // 「查到啦」还在念时孩子点了词：读音优先，下一回照常读「说吧」；不等提示语就要开麦克风、可还有声音在念：等它念完（最多等一下，还在念就掐掉）；
+  // 麦克风开着时问字自己念「写对啦」：不算孩子问的
+  const busyPad = await openPad(() => { window.WENZI_VOICE_TIMING.primeStart = 5000; window.WENZI_VOICE_TIMING.cueMax = 1200; window.WENZI_VOICE_TIMING.quiet = 300; });
+  const wordButton = busyPad.page.locator("#wordRow [data-word]").first();
+  const hearWord = async () => { const word = await wordButton.getAttribute("data-word"); await wordButton.tap(); return word; };
+  await busyPad.page.goto(url);
+  await busyPad.tap();
+  await busyPad.waitRec(1);
+  await busyPad.fire(0, "start");
+  await busyPad.fire(0, "result", { text: "蓝天的蓝", final: true });
+  await busyPad.fire(0, "end");
+  const wordA = await hearWord(); // 「查到啦」挂着没出声，孩子先点了组词里的一个词听读音
+  await busyPad.logHas("提前读没成（超时）"); // 兜底到点：作废这一句，读音照念
+  assert.deepEqual(await busyPad.synth(), { speaking: true, cancels: 1 });
+  assert.deepEqual(await busyPad.spoken(), [wordA]);
+  await busyPad.said();
+  await busyPad.tap();
+  assert.equal(await busyPad.last(), "说吧");
+  await busyPad.said();
+  await busyPad.waitRec(2);
+  // 查完的时候，孩子刚点的词的读音还在念：让给它，这一回不提前读
+  await busyPad.fire(1, "start");
+  await busyPad.fire(1, "result", { text: "绿地的绿", final: true });
+  const wordB = await hearWord();
+  await busyPad.fire(1, "end");
+  await busyPad.logHas("有朗读在放，这一回不提前读");
+  assert.deepEqual(await busyPad.spoken(), [wordA, "说吧", wordB]);
+  await busyPad.said();
+  await busyPad.tap();
+  assert.equal(await busyPad.last(), "说吧");
+  await busyPad.said();
+  await busyPad.waitRec(3);
+  // 「查到啦」还在念，孩子点了词听读音：读音优先，「查到啦」作废，下一回照常读提示语
+  await busyPad.fire(2, "start");
+  await busyPad.fire(2, "result", { text: "红花的红", final: true });
+  await busyPad.fire(2, "end");
+  assert.equal(await busyPad.last(), "查到啦");
+  const wordC = await hearWord();
+  await busyPad.logHas("提前读没成（被打断）");
+  await busyPad.said();
+  await busyPad.tap();
+  await busyPad.page.waitForFunction(() => window.__spoken[window.__spoken.length - 1] === "说吧");
+  assert.equal(await busyPad.label(), "准备听…");
+  await busyPad.said();
+  await busyPad.waitRec(4);
+  // 这一回查完提前读了「查到啦」；读音还在念的时候按了麦克风：不开麦克风，等它念完
+  await busyPad.fire(3, "start");
+  await busyPad.fire(3, "result", { text: "黄花的黄", final: true });
+  await busyPad.fire(3, "end");
+  assert.equal(await busyPad.last(), "查到啦");
+  await busyPad.said();
+  await hearWord();
+  await busyPad.tap();
+  assert.equal(await busyPad.label(), "准备听…");
+  assert.match(await busyPad.tip(), /等这个声音念完/);
+  await busyPad.page.waitForTimeout(150);
+  assert.equal(await busyPad.recs(), 4);
+  const cancelsBefore = (await busyPad.synth()).cancels;
+  await busyPad.said();
+  await busyPad.waitRec(5);
+  assert.equal(await busyPad.label(), "打开麦克风…");
+  assert.equal((await busyPad.synth()).cancels, cancelsBefore);
+  await busyPad.logHas("有声音在念，等它念完");
+  // 麦克风开着，孩子没说话、先去描字，描对了问字念「写对啦」：不算他问的
+  await busyPad.fire(4, "start");
+  assert.equal(await busyPad.label(), "我在听…");
+  await busyPad.fire(4, "result", { text: "写对啦", final: true });
+  await busyPad.logHas("听到的是问字自己念的，不算");
+  assert.equal(await busyPad.label(), "我在听…");
+  await busyPad.fire(4, "end");
+  assert.match(await busyPad.tip(), /没听清/);
+  assert.equal(await busyPad.label(), "按了变红就说");
+  // 读音还在念（比如一句长的）：最多等一下，还在念就掐掉，再开麦克风
+  await busyPad.tap();
+  assert.equal(await busyPad.last(), "说吧");
+  await busyPad.said();
+  await busyPad.waitRec(6);
+  await busyPad.fire(5, "start");
+  await busyPad.fire(5, "result", { text: "黑板的黑", final: true });
+  await busyPad.fire(5, "end");
+  assert.equal(await busyPad.last(), "查到啦");
+  await busyPad.said();
+  await hearWord();
+  // 就算掐掉之后 iPad 还咬定「在念」（它偶尔会这样），也只能等这一下，不能一直等下去
+  await busyPad.page.evaluate(() => { window.speechSynthesis.stuck = true; });
+  await busyPad.tap();
+  assert.equal(await busyPad.label(), "准备听…");
+  await busyPad.waitRec(7);
+  await busyPad.logHas("等不及了，掐掉正在念的");
+  assert.equal((await busyPad.synth()).speaking, true);
+  assert.equal(await busyPad.page.evaluate(() => JSON.parse(localStorage.getItem("ruogu-wenzi-voicelog-v1")).filter(line => line.includes("等不及了")).length), 1);
+  await busyPad.fire(6, "start");
+  assert.equal(await busyPad.label(), "我在听…");
+  assert.deepEqual(await busyPad.calls(), Array(7).fill("start"));
+  assert.deepEqual(busyPad.errors, []);
+  await busyPad.ctx.close();
   // 真正的离线检查：安装本应用的缓存后断网重载。
   const offlineContext = await browser.newContext({ serviceWorkers: "allow" });
   const offlinePage = await offlineContext.newPage();
@@ -559,5 +771,5 @@ let browser;
   assert.equal(await offlinePage.locator("#result .char-cell").count(), 2);
   assert.match(await offlinePage.locator("#result .word-syn").evaluate(node => { const copy = node.cloneNode(true); copy.querySelectorAll("rt,rp").forEach(el => el.remove()); return copy.textContent; }), /强烈/);
   await offlineContext.close();
-  console.log(JSON.stringify({ ok: true, tested: "默认页签为问字、词典查询与浏览、楷体实际加载、语音路由、iPad 语音（头一回不读提示语、之后先读提示语、不掐断、等上一次结束、聋了改键盘）、「按了就能说」实验（提前读提示语、不成自动关掉）、朗读、拼音、词袋重载、查字笔顺、整词问字（田字格＋近义词，含离线）、旧记录保留、存储异常、离线、三种屏幕", qaDir }));
+  console.log(JSON.stringify({ ok: true, tested: "默认页签为问字、词典查询与浏览、楷体实际加载、语音路由、iPad 语音（头一回不读提示语、之后先读「说吧」、「按了就能说」默认开（提前读提示语、读的时候按下去等它读完、成了记一笔、不成自动关掉）、读完「说吧」还聋换回「准备一下」、不掐断、等上一次结束、没声音先提示再按才算聋、到点兜底、聋了改键盘、量到的等待、问字自己念的读音不掐掉也不听进去）、朗读、拼音、词袋重载、查字笔顺、整词问字（田字格＋近义词，含离线）、旧记录保留、存储异常、离线、三种屏幕", qaDir }));
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => { if (browser) await browser.close(); server.close(); });

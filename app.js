@@ -473,14 +473,26 @@
         ${wishList.length ? `<button class="btn stamp" type="button" id="copyWish">复制「想听故事」${wishList.length} 个字</button>` : ""}
       </div>
       <p class="note" id="copyNote"></p>
-      ${IOS ? `
+      ${IOS ? (() => {
+        const mode = quickMode();
+        const quickOn = !["off", "failed"].includes(mode);
+        const cue = cueText();
+        const status = mode === "ok" ? "这台 iPad 上试过了，成了。" : mode === "failed" ? "这台 iPad 上试过，没成，已经自动关掉。" : mode === "off" ? "已关掉。" : "";
+        const timing = readTiming();
+        const secs = ms => (ms / 1000).toFixed(1);
+        const waits = timing.first || timing.later
+          ? `这台 iPad 上量到的等待（按下去到按钮变红）：打开后头一回${timing.first ? ` ${secs(timing.first)} 秒` : "还没量"}，之后${timing.later ? ` ${secs(timing.later)} 秒` : "还没量"}。`
+          : "";
+        return `
       <div style="margin-top:18px;padding:12px 14px;border:1px solid var(--line);border-radius:14px">
         <label style="display:flex;gap:10px;align-items:flex-start;font-size:15px;line-height:1.55">
-          <input type="checkbox" id="quickVoice" style="flex:none;width:18px;height:18px;margin-top:3px" ${quickMode() === "on" ? "checked" : ""}>
-          <span><b>按了就能说</b>（实验）<br><small style="font-size:13px">iPad 系统的毛病，让每次听之前都要先读一句提示语。打开后，问字会在查完上一个字时把这句话提前读完，下一次按麦克风就直接听。打开后请家长先连着问两次：第二次不用等提示语、能听进去，就是成了；要是没反应，它会自己关掉，那一次要把「问字」从后台划掉重开。</small></span>
+          <input type="checkbox" id="quickVoice" style="flex:none;width:18px;height:18px;margin-top:3px" ${quickOn ? "checked" : ""}>
+          <span><b>按了就能说</b><br><small style="font-size:13px">iPad 系统的毛病，每回听之前都要先读一句提示语（现在读「${cue}」）。打开后，问字会在查完上一个字时说一句「查到啦」，把下一回的提示语提前读完：之后按麦克风直接听，不用等。请家长连着问三次：第三回不等提示语、也听得进，就是成了。万一没反应，它会自己关掉，那一次要把「问字」从后台划掉重开。</small></span>
         </label>
-        <p class="note" id="quickNote" style="margin:8px 0 0">${quickMode() === "off" ? "这台 iPad 上试过，没成，已经自动关掉。" : ""}</p>
-      </div>` : ""}
+        <p class="note" id="quickNote" style="margin:8px 0 0">${status}</p>
+        ${waits ? `<p class="note" style="margin:4px 0 0">${waits}</p>` : ""}
+      </div>`;
+      })() : ""}
       <details class="voice-log" style="margin-top:18px">
         <summary>语音记录（麦克风不灵时，复制发给忘言）</summary>
         <pre style="white-space:pre-wrap;word-break:break-all;font-size:12px;line-height:1.5;max-height:40vh;overflow:auto;margin:10px 0">${escapeHtml(readVoiceLog().slice(-60).join("\n") || "还没有记录。")}</pre>
@@ -502,9 +514,9 @@
     const quickBox = document.getElementById("quickVoice");
     if (quickBox) quickBox.addEventListener("change", () => {
       const on = quickBox.checked;
-      try { localStorage.setItem(QUICK_KEY, on ? "on" : "off"); } catch (_) {}
+      stored(QUICK_KEY, on ? "on" : "off");
       quick.primed = false;
-      document.getElementById("quickNote").textContent = on ? "已打开。关掉这个窗口，连着问两次字试试。" : "已关掉，照旧每次等提示语。";
+      document.getElementById("quickNote").textContent = on ? "已打开。关掉这个窗口，连着问三次字试试。" : "已关掉：每回听一句提示语再开口。";
       voiceNote(`「按了就能说」${on ? "打开" : "关掉"}`);
     });
     openSheet();
@@ -532,13 +544,19 @@
   //   ② 一次只听一句（continuous = false）；
   //   ③ 页面永远不 stop()/abort() 掐断，让每一次自己结束——掐断过一次，之后就一直聋。
   // 代价是多等一句提示语。真正能开口的时刻以按钮变红为准：提示语念完，iPad 还要零点几秒才打开麦克风
-  // （打开应用后的头一回要两三秒，这是系统自己慢）。想按了就说，见下面「按了就能说」那段。
+  // （打开应用后的头一回要两三秒，这是系统自己慢）。想少等，见下面「按了就能说」那段。
   const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
-  const CUE = "准备一下";
+  // 提示语越短等得越少：「说吧」两个字。万一这台 iPad 读完它还是聋，fail() 会换回长的那句
+  const CUES = { short: "说吧", long: "准备一下" };
+  // 查到字之后先说的这一句，就是下一回的提示语——只是趁孩子看田字格的时候提前读了
   const PRE_CUE = "查到啦";
-  const T = { cueGap: 100, cueMax: 2500, settle: 5000, startMax: 15000, silence: 2500, listenMax: 12000, keyboard: 90000, ...(window.WENZI_VOICE_TIMING || {}) };
+  const T = { cueGap: 100, cueMax: 2500, primeStart: 700, quiet: 1500, settle: 5000, startMax: 15000, silence: 2500, listenMax: 12000, listenHard: 20000, keyboard: 90000, ...(window.WENZI_VOICE_TIMING || {}) };
+  // 问字自己会念的几句：麦克风把它们听了进去，不算孩子说的
+  const OWN_VOICE = /^(?:写对啦|.{1,12}，写对啦|查到啦|说吧|准备一下)$/;
   const VOICE_LOG = "ruogu-wenzi-voicelog-v1";
   const QUICK_KEY = "ruogu-wenzi-quick-voice-v1";
+  const CUE_KEY = "ruogu-wenzi-voice-cue-v1";
+  const TIMING_KEY = "ruogu-wenzi-voice-timing-v1";
   let session = null;      // 正在进行的这一次「听」
   let lastSession = null;  // 最近开过的一次（iPad 上要等它自己结束，再开下一次）
   let sessionCount = 0;
@@ -546,7 +564,7 @@
   let misses = 0;          // 连着几次什么也没听到
   let keyboardUntil = 0;   // iPad 麦克风不灵时，这段时间里按麦克风改成打开键盘，用 🎤 听写
   let saying = null;       // 正在读的那一句（留个引用：iOS 上朗读对象被回收，就收不到 onend）
-  const quick = { primed: false, token: null };
+  const quick = { primed: false, pending: null }; // primed：下一回不用读提示语；pending：「查到啦」正在读，还没读完
 
   function setTip(text, hot) {
     els.tip.textContent = text;
@@ -569,9 +587,26 @@
     voiceNote(`#${s.id} +${Date.now() - s.t0}ms ${text}`);
   }
 
-  // 「按了就能说」实验（家长在「我问过的字」里开关）：每次现读，一改就生效
-  function quickMode() {
-    try { return localStorage.getItem(QUICK_KEY) || ""; } catch (_) { return ""; }
+  function stored(key, value) {
+    try {
+      if (value === undefined) return localStorage.getItem(key) || "";
+      localStorage.setItem(key, value);
+    } catch (_) {}
+    return value === undefined ? "" : value;
+  }
+
+  // 「按了就能说」：没设、on、ok 都是开；off 是家长关的；failed 是在这台 iPad 上试过没成。每次现读，一改就生效
+  function quickMode() { return stored(QUICK_KEY); }
+  function quickEnabled() { return !["off", "failed"].includes(quickMode()); }
+  function cueText() { return stored(CUE_KEY) === "long" ? CUES.long : CUES.short; }
+  function readTiming() {
+    try { const t = JSON.parse(localStorage.getItem(TIMING_KEY) || "{}"); return t && typeof t === "object" ? t : {}; } catch (_) { return {}; }
+  }
+  // 记下「按下去到按钮变红」等了多久（打开后的头一回、之后各记最近一次），家长在「我问过的字」里看得到
+  function rememberWait(s, ms) {
+    const t = readTiming();
+    if (s.id === 1) t.first = ms; else t.later = ms;
+    try { localStorage.setItem(TIMING_KEY, JSON.stringify(t)); } catch (_) {}
   }
 
   // iPad 上的识别结果不一定是能展开的列表，逐条取更稳。
@@ -620,7 +655,8 @@
   }
 
   // 读一句短话，读完（或者读不出来）再办下一件事。同一时间只读一句：新的一句要开口，先把上一句算作「被打断」。
-  const SAID = { end: "读完", none: "（这里不能朗读，直接开始）", timeout: "超时", throw: "没读出来" };
+  // 交回一个把手：handle.started 是「已经出声」，handle.cancel() 是作废这一句。
+  const SAID = { end: "读完", none: "（这里不能朗读，直接开始）", timeout: "超时", throw: "没读出来", interrupted: "被打断", canceled: "被打断", "not-started": "没开口" };
   function say(text, onDone) {
     if (saying) saying.cancel();
     const synth = window.speechSynthesis;
@@ -634,20 +670,26 @@
       if (saying === handle) saying = null;
       onDone(how);
     };
-    handle = { utterance: null, cancel() { finish("interrupted"); try { if (synth) synth.cancel(); } catch (_) {} } };
+    // 清朗读队列。这一句还没出声、却有别的声音正在念（比如孩子刚点了词听读音），就不动别人的：
+    // 这种时候它多半是被 iPad 悄悄吞了（见 prime），cancel() 掐掉的只会是别人的声音
+    const quiet = () => {
+      try { if (!synth) return; if (handle.started || !(synth.speaking || synth.pending)) synth.cancel(); } catch (_) {}
+    };
+    handle = { utterance: null, started: false, cancel(how) { finish(how || "interrupted"); quiet(); } };
     saying = handle;
-    if (!synth || typeof window.SpeechSynthesisUtterance !== "function") return finish("none");
+    if (!synth || typeof window.SpeechSynthesisUtterance !== "function") { finish("none"); return handle; }
     const speak = () => {
       const utterance = new window.SpeechSynthesisUtterance(text);
       utterance.lang = "zh-CN";
       utterance.rate = 1;
       const voice = chineseVoice();
       if (voice) utterance.voice = voice;
+      utterance.onstart = () => { handle.started = true; };
       utterance.onend = () => finish("end");
       utterance.onerror = (event) => finish((event && event.error) || "error");
       handle.utterance = utterance;
       // 朗读卡住（iPad 上偶尔 onend 永远不来）：清掉朗读队列，照样往下走
-      guard = window.setTimeout(() => { try { synth.cancel(); } catch (_) {} finish("timeout"); }, T.cueMax);
+      guard = window.setTimeout(() => { quiet(); finish("timeout"); }, T.cueMax);
       try { synth.speak(utterance); } catch (_) { finish("throw"); }
     };
     let busy = false;
@@ -655,6 +697,7 @@
     // 刚 cancel() 完马上 speak()，iPad 上偶尔连新的一句也一起吞掉：缓一口气再读
     if (busy) guard = window.setTimeout(speak, T.cueGap);
     else speak();
+    return handle;
   }
 
   function startListening() {
@@ -666,11 +709,13 @@
     }
     const id = ++sessionCount;
     const prev = lastSession;
-    // iPad 上只有这些时候要先读提示语：不是头一回，而且上一回查完也没有提前读过（「按了就能说」）
-    const primed = IOS && quick.primed;
+    // iPad 上要先读提示语的，只剩「不是头一回、上一回查完也没有提前读过」的那些回。
+    // 「查到啦」还在读也算提前读过：等它读完就直接听，不重读
+    const running = IOS && Boolean(quick.pending && quick.pending.handle && quick.pending.handle.started);
+    const primed = IOS && (quick.primed || running);
     quick.primed = false;
     const cued = IOS && id > 1 && !primed;
-    const s = { id, t0: Date.now(), phase: cued ? "cue" : "starting", heard: "", answered: false, found: false, ended: false, timers: [], prev, cued, primed };
+    const s = { id, t0: Date.now(), phase: cued ? "cue" : "starting", heard: "", answered: false, found: false, ended: false, timers: [], prev, cued, running, primed: primed && !running };
     session = s;
     lastSession = s;
     if (id === 1) {
@@ -678,32 +723,53 @@
       voiceNote(`环境 ${navigator.userAgent}${standalone ? "｜主屏应用" : ""}`);
     }
     const last = prev && prev.rec ? `（上一次${prev.ended ? "已结束" : prev.answered ? "查完了，但没收到结束" : "还没结束"}，${((s.t0 - prev.t0) / 1000).toFixed(1)} 秒前按的）` : "";
-    note(s, `按麦克风${last}${cued ? "" : primed ? "｜提前读过提示语，不用等" : "｜头一回，不读提示语"}`);
+    note(s, `按麦克风${last}${cued ? "" : running ? "｜「查到啦」还在读，等它读完" : primed ? "｜提前读过提示语，不用等" : "｜头一回，不读提示语"}`);
     if (!IOS) {
       if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch (_) {} }
       return listen(s);
     }
-    if (!cued) {
-      micUi("opening");
-      setTip("正在打开麦克风，按钮变红就可以说。", true);
-      return afterPrevious(s, () => listen(s));
+    if (cued) return whenReady(s);
+    if (running) {
+      micUi("cue");
+      setTip("听到「查到啦」说完，按钮变红就开口。", true);
+      return afterPrevious(s, () => afterPrime(s));
     }
-    whenReady(s);
+    micUi("opening");
+    setTip("正在打开麦克风，按钮变红就可以说。", true);
+    afterPrevious(s, () => listen(s));
   }
 
   // iPad：两件事同时等——提示语读完、上一次自己结束。两件都办完再开始听（先后等是白等）。
   function whenReady(s) {
+    const cue = cueText();
+    s.cue = cue;
+    s.cued = true;
     micUi("cue");
-    setTip("听到「准备一下」，按钮变红就开口。", true);
+    setTip(`听到「${cue}」，按钮变红就开口。`, true);
     let left = 2;
     const next = () => { left -= 1; if (left === 0) listen(s); };
-    say(CUE, (how) => {
+    say(cue, (how) => {
       if (session !== s) return;
       note(s, `提示语${SAID[how] || `没读完（${how}）`}`);
       micUi("opening");
       later(s, next, T.cueGap);
     });
     afterPrevious(s, next);
+  }
+
+  // 「查到啦」还在读的时候按了麦克风：等它读完（很快）就开始听。它要是没读完，照常读提示语
+  function afterPrime(s) {
+    if (session !== s) return;
+    if (quick.pending) return later(s, () => afterPrime(s), 40);
+    if (quick.primed) {
+      quick.primed = false;
+      s.primed = true;
+      s.running = false;
+      note(s, "「查到啦」读完了");
+      return later(s, () => listen(s), T.cueGap);
+    }
+    note(s, "「查到啦」没读完，改读提示语");
+    whenReady(s);
   }
 
   // iPad：上一次还没自己结束就开新的，系统会把它掐断（之后就一直聋）。等它结束，最多等 T.settle。
@@ -720,8 +786,35 @@
     check();
   }
 
+  // 听的时候给孩子的提示（问字页和近义词页举的例子不一样）
+  function listenTip() {
+    const charMode = !window.WENZI_WRITING || window.WENZI_WRITING.getView() === "characters";
+    return charMode ? "说吧，比如「鲜艳的艳」。" : "说吧，比如「可爱的近义词有哪些」。";
+  }
+
+  // 朗读这会儿有没有声音在念、或者在排队
+  function speechBusy() {
+    try { const synth = window.speechSynthesis; return Boolean(synth && (synth.speaking || synth.pending)); } catch (_) { return false; }
+  }
+
   function listen(s) {
     if (session !== s) return;
+    // 别的声音还在念（「写对啦」、刚点的词的读音）：等它念完再开麦克风，不然麦克风会把自己念的话也听进去。
+    // 最多等 T.quiet；还在念就掐掉——孩子按了麦克风，就是要说话了。掐过一次就往下走：
+    // iPad 偶尔会在掐掉之后还说「在念」，信它的话就永远开不了麦克风
+    if (IOS && !s.quietDone && speechBusy()) {
+      if (!s.quietSince) {
+        s.quietSince = Date.now();
+        micUi("cue");
+        setTip("等这个声音念完，按钮变红就开口。", true);
+        note(s, "有声音在念，等它念完");
+      }
+      if (Date.now() - s.quietSince < T.quiet) return later(s, () => listen(s), 60);
+      note(s, "等不及了，掐掉正在念的");
+      s.quietDone = true;
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+      return later(s, () => listen(s), T.cueGap);
+    }
     let rec;
     try { rec = new Recognition(); } catch (error) { return fail(s, `new 出错 ${(error && error.message) || error}`); }
     s.rec = rec;
@@ -735,15 +828,20 @@
       note(s, "开始听");
       if (session !== s || s.phase !== "starting") return;
       s.phase = "listening";
+      if (IOS) rememberWait(s, Date.now() - s.t0);
       micUi("listening");
-      const charMode = !window.WENZI_WRITING || window.WENZI_WRITING.getView() === "characters";
-      setTip(charMode ? "说吧，比如「鲜艳的艳」。" : "说吧，比如「可爱的近义词有哪些」。", true);
-      // 听了一阵：听到了就照听到的查；一个字也没听到，iPad 上多半是「聋」了
+      setTip(listenTip(), true);
+      // 听了一阵：听到了就照听到的查。一个字也没听到——iPad 上分不清是孩子还没开口，还是系统又「聋」了：
+      // 先不收（孩子这会儿开口照样听得进），只换一句提示。孩子刚说了话却没反应，会再按一下，那一下才是「聋」的凭据（见 tapAgain）。
       later(s, () => {
         if (session !== s) return;
         if (s.heard) return answer(s, "听够了");
-        if (IOS) return fail(s, "开始听了却一直没听到声音");
-        missed(s);
+        if (!IOS) return missed(s);
+        s.silent = true;
+        note(s, "一直没听到声音，先提示");
+        setTip("还没听到声音。直接说就行；刚说了却没反应，再按一下麦克风。", true);
+        // 一直没人说话也不能让麦克风干等着：到点照「不灵」处理
+        later(s, () => { if (session === s) fail(s, "等了很久，一直没听到声音"); }, T.listenHard - T.listenMax);
       }, T.listenMax);
     };
     rec.onaudiostart = () => note(s, "麦克风开了");
@@ -754,8 +852,18 @@
       const final = lastIsFinal(event);
       note(s, `${final ? "结果" : "听到"}「${text.slice(0, 24)}」`);
       if (session !== s || !text) return;
+      // 麦克风开着的时候问字自己念了一句（孩子没说话，先去描字，描对了念「写对啦」）：不算他问的
+      if (IOS && OWN_VOICE.test(text.trim())) {
+        if (!s.own) { s.own = true; note(s, "听到的是问字自己念的，不算"); }
+        return;
+      }
       s.heard = text;
       els.input.value = text;
+      // 没等提示语就听、还真听进了字：「按了就能说」在这台 iPad 上是管用的，记下来
+      if (IOS && s.primed && !s.counted) {
+        s.counted = true;
+        if (quickEnabled() && quickMode() !== "ok") { stored(QUICK_KEY, "ok"); voiceNote("「按了就能说」成了：这台 iPad 上管用"); }
+      }
       if (final) return answer(s, "说完了");
       // 一直不给最终结果：停顿一会儿，就照听到的查
       window.clearTimeout(s.silence);
@@ -791,10 +899,12 @@
     if (s.phase === "listening") {
       if (s.heard) return answer(s, "按键说完了");
       if (!IOS) { try { s.rec.stop(); } catch (_) {} return; } // 电脑上：停下来等结果
+      // 提示过「还没听到声音」之后又按了，还是一个字也没听到：孩子说了，系统没听——这才是真「聋」
+      if (s.silent) return fail(s, "提示之后又按了一下，还是一个字也没听到");
       return setTip("我在听呢，说完停一下就好。", true);
     }
     if (!IOS && s.phase === "starting") { finish(s, "abort"); return startListening(); } // 电脑上：重新来
-    setTip(s.cued ? "听到「准备一下」，按钮变红就开口。" : "正在打开麦克风，按钮变红就可以说。", true);
+    setTip(s.quietSince ? "等这个声音念完，按钮变红就开口。" : s.cued ? `听到「${s.cue || cueText()}」，按钮变红就开口。` : s.running ? "听到「查到啦」说完，按钮变红就开口。" : "正在打开麦克风，按钮变红就可以说。", true);
   }
 
   function answer(s, why) {
@@ -835,8 +945,12 @@
     // 「按了就能说」那一回反而听不进：这个办法在这台 iPad 上不行，关掉，以后照旧等提示语
     const tried = s.primed;
     if (tried) {
-      try { localStorage.setItem(QUICK_KEY, "off"); } catch (_) {}
+      stored(QUICK_KEY, "failed");
       voiceNote("「按了就能说」没成，已自动关掉");
+    } else if (s.cued && s.cue === CUES.short) {
+      // 刚读完「说吧」就聋：多半是这两个字太短，这台 iPad 要读长的那句
+      stored(CUE_KEY, "long");
+      voiceNote("读完「说吧」还是不灵，以后改读「准备一下」");
     }
     quick.primed = false;
     keyboardUntil = Date.now() + T.keyboard;
@@ -853,21 +967,28 @@
     else setTip(`没听清，再试一次，或者点键盘上的 🎤 说话。${said ? `（${said}）` : ""}`, true);
   }
 
-  // 「按了就能说」（实验，家长在「我问过的字」里打开）：系统这个毛病，要的是「两次识别之间读过一句话」。
-  // 所以这一次查到了字、识别自己结束之后，趁孩子看田字格，把下一次要读的那句话提前读完；
-  // 下一次按麦克风就直接开始听，不用再等提示语。
-  // 这是照着 bug 里几份报告的道理推出来的，没在真 iPad 上验过。下一次要是反而听不进，fail() 会把实验关掉。
+  // 「按了就能说」（家长可以在「我问过的字」里关掉）：系统这个毛病，要的只是「两次识别之间读过一句话」，
+  // 并不非要贴着 start() 读。所以这一次查到了字、识别自己结束之后，趁孩子看田字格，把下一回的提示语提前读完；
+  // 下一次按麦克风就直接开始听，不用再等。
+  // 这是照着 bug 里几份报告的道理推出来的。在这台 iPad 上真听进了字，会记一笔「成了」；
+  // 要是反而听不进，fail() 会把它关掉，以后照旧每回读提示语。
   function prime(s) {
-    if (!IOS || quickMode() !== "on" || session || saying) return;
-    const token = {};
-    quick.token = token;
+    if (!IOS || !quickEnabled() || session || saying) return;
+    // 有声音正在念（孩子刚点了词听读音）：让给它，这一回不提前读，下一回照旧读提示语
+    if (speechBusy()) return note(s, "有朗读在放，这一回不提前读");
     const from = Date.now();
+    const pending = { handle: null };
+    quick.pending = pending;
     note(s, "提前读下一句的提示语");
-    say(PRE_CUE, (how) => {
-      if (quick.token !== token) return;
+    pending.handle = say(PRE_CUE, (how) => {
+      if (quick.pending !== pending) return;
+      quick.pending = null;
       quick.primed = how === "end";
-      voiceNote(`提前读${how === "end" ? `完了（${Date.now() - from} 毫秒）` : `没成（${how}）`}`);
+      voiceNote(`提前读${how === "end" ? `完了（${Date.now() - from} 毫秒）` : `没成（${SAID[how] || how}）`}`);
     });
+    // 这一句不是在按键的时候读的。页面里还没有在按键时朗读过的话，iPad 会把它悄悄吞掉（不出声、也没有事件）：
+    // 等一小会儿没动静就作废，别让它挂着
+    window.setTimeout(() => { if (quick.pending === pending && !pending.handle.started) pending.handle.cancel("not-started"); }, T.primeStart);
   }
 
   // ---------- 事件 ----------
@@ -883,8 +1004,9 @@
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) return;
     if (session) { voiceNote(`#${session.id} 页面切到后台`); finish(session, "abort"); }
+    quick.primed = false; // 切出去再回来，系统里的状态说不准：下一回照旧先读提示语
     if (saying) saying.cancel();
-    else if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch (_) {} }
+    if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch (_) {} }
   });
   // 换页签时还在听：电脑上停下来（照听到的查）；iPad 上不掐断，让它自己说完
   window.addEventListener("wenzi:viewchange", () => {
